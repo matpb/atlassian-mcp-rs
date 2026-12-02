@@ -62,7 +62,7 @@ You can send **both** Atlassian (Jira/Confluence) and Bitbucket headers on every
 | `MCP_PUBLIC_URL` | derived from `X-Forwarded-Proto`/`X-Forwarded-Host`/`Host` | Origin agents reach the server at; used to build `jira_get_attachment_upload_url` links. Set it behind a proxy that does not forward those headers. |
 | `MCP_MAX_UPLOAD_BYTES` | `104857600` | Body limit for `PUT /upload/{token}`. |
 | `MCP_RETRY_MAX_ATTEMPTS` | `4` | Sends per Atlassian request, the first one included (1 to 10). `1` turns retries off. |
-| `MCP_RETRY_MAX_WAIT_SECONDS` | `20` | Longest single wait before a retry (1 to 300). When Atlassian asks for more, the call fails at once and reports the wait. |
+| `MCP_RETRY_MAX_WAIT_SECONDS` | `20` | Longest single wait before a retry (1 to 300). When Atlassian asks for more, the call fails at once without a retry; a `429` reports the wait it asked for. |
 | `MCP_RETRY_BUDGET_SECONDS` | `40` | Time one Atlassian request may spend sending and waiting before its last attempt (1 to 600); no retry starts past it. Keep it under your MCP client's tool timeout (60 seconds in several clients). |
 
 Optional: `RUST_LOG` for tracing.

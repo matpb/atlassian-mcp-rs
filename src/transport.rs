@@ -77,7 +77,9 @@ impl RetryPolicy {
             Some(asked) if asked > self.max_wait => return None,
             Some(asked) => {
                 let spread = asked.mul_f64(0.3).min(Duration::from_secs(1));
-                (asked + spread.mul_f64(unit)).min(self.max_wait)
+                asked
+                    .saturating_add(spread.mul_f64(unit))
+                    .min(self.max_wait)
             }
             None => self
                 .backoff(attempt)
@@ -871,10 +873,13 @@ mod tests {
             max_wait: Duration::MAX,
             budget: Duration::MAX,
         };
-        assert_eq!(
-            p.next_wait(1, SECOND, Some(Duration::MAX), 0.0),
-            Some(Duration::MAX)
-        );
+        for unit in [0.0, 1.0] {
+            assert_eq!(
+                p.next_wait(1, SECOND, Some(Duration::MAX), unit),
+                Some(Duration::MAX),
+                "{unit}"
+            );
+        }
     }
 
     #[test]
