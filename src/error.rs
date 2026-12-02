@@ -7,6 +7,13 @@ pub enum ClientError {
     Invalid(String),
     /// Transport, HTTP status or response decoding failure; JSON-RPC -32603.
     Upstream(String),
+    /// Upstream answered 429 and the retries are spent; JSON-RPC -32603 with `data.reason` `rate_limited`.
+    RateLimited {
+        message: String,
+        retry_after_seconds: u64,
+        /// False when no header named the wait and the number is this server's own backoff.
+        named_by_server: bool,
+    },
 }
 
 impl ClientError {
@@ -21,6 +28,7 @@ impl ClientError {
     pub fn message(&self) -> &str {
         match self {
             Self::Invalid(m) | Self::Upstream(m) => m,
+            Self::RateLimited { message, .. } => message,
         }
     }
 
@@ -29,6 +37,15 @@ impl ClientError {
         match self {
             Self::Invalid(m) => Self::Invalid(format!("{prefix}{m}")),
             Self::Upstream(m) => Self::Upstream(format!("{prefix}{m}")),
+            Self::RateLimited {
+                message,
+                retry_after_seconds,
+                named_by_server,
+            } => Self::RateLimited {
+                message: format!("{prefix}{message}"),
+                retry_after_seconds,
+                named_by_server,
+            },
         }
     }
 }
@@ -46,6 +63,18 @@ impl From<ClientError> for rmcp::ErrorData {
         match e {
             ClientError::Invalid(m) => rmcp::ErrorData::invalid_params(m, None),
             ClientError::Upstream(m) => rmcp::ErrorData::internal_error(m, None),
+            ClientError::RateLimited {
+                message,
+                retry_after_seconds,
+                named_by_server,
+            } => rmcp::ErrorData::internal_error(
+                message,
+                Some(serde_json::json!({
+                    "reason": "rate_limited",
+                    "retry_after_seconds": retry_after_seconds,
+                    "retry_after_source": if named_by_server { "server" } else { "backoff" },
+                })),
+            ),
         }
     }
 }
@@ -88,6 +117,31 @@ mod tests {
     }
 
     #[test]
+    fn rate_limited_maps_to_32603_with_the_wait_in_data() {
+        let e = rmcp::ErrorData::from(ClientError::RateLimited {
+            message: "Jira returned 429 Too Many Requests: slow down".into(),
+            retry_after_seconds: 12,
+            named_by_server: true,
+        });
+        assert_eq!(e.code.0, -32603);
+        assert_eq!(e.message, "Jira returned 429 Too Many Requests: slow down");
+        assert_eq!(
+            e.data,
+            Some(serde_json::json!({
+                "reason": "rate_limited",
+                "retry_after_seconds": 12,
+                "retry_after_source": "server"
+            }))
+        );
+        let guessed = rmcp::ErrorData::from(ClientError::RateLimited {
+            message: "Bitbucket returned 429 Too Many Requests: slow down".into(),
+            retry_after_seconds: 8,
+            named_by_server: false,
+        });
+        assert_eq!(guessed.data.expect("data")["retry_after_source"], "backoff");
+    }
+
+    #[test]
     fn context_keeps_variant_and_prefixes() {
         assert_eq!(
             ClientError::invalid("jql must not be empty").context("Jira search/jql failed: "),
@@ -96,6 +150,19 @@ mod tests {
         assert_eq!(
             ClientError::upstream("request failed").context("Jira search/jql failed: "),
             ClientError::Upstream("Jira search/jql failed: request failed".to_string())
+        );
+        let limited = ClientError::RateLimited {
+            message: "Jira returned 429 Too Many Requests: x".into(),
+            retry_after_seconds: 3,
+            named_by_server: true,
+        };
+        assert_eq!(
+            limited.context("Jira search/jql failed: "),
+            ClientError::RateLimited {
+                message: "Jira search/jql failed: Jira returned 429 Too Many Requests: x".into(),
+                retry_after_seconds: 3,
+                named_by_server: true,
+            }
         );
     }
 

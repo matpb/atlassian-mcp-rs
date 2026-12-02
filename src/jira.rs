@@ -1,18 +1,16 @@
-use std::time::Duration;
-
-use reqwest::Client;
+use axum::body::Bytes;
 use reqwest::multipart;
 use serde_json::{Value, json};
 
 use crate::credentials::AtlassianCredentials;
 use crate::error::{ClientError, ClientResult, check_range};
+use crate::transport::{self, Http};
 
 const COMMENT_PAGE_SIZE: u32 = 100;
-const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
 pub struct JiraClient {
-    http: Client,
+    http: Http,
     api_root: String,
     agile_root: String,
     email: String,
@@ -20,7 +18,7 @@ pub struct JiraClient {
 }
 
 impl JiraClient {
-    pub fn new(http: Client, creds: &AtlassianCredentials) -> Self {
+    pub fn new(http: Http, creds: &AtlassianCredentials) -> Self {
         Self {
             http,
             api_root: creds.jira_rest_v3_root(),
@@ -28,14 +26,6 @@ impl JiraClient {
             email: creds.email.clone(),
             token: creds.api_token.clone(),
         }
-    }
-
-    pub fn build_http_client() -> ClientResult<Client> {
-        Client::builder()
-            .timeout(HTTP_TIMEOUT)
-            .user_agent(concat!("atlassian-mcp/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| ClientError::upstream(e.to_string()))
     }
 
     pub async fn get_issue_for_ai(
@@ -463,29 +453,13 @@ impl JiraClient {
 
         check_range("max_results", u64::from(max_results), 1, 50)?;
         let url = format!("{}/user/search", self.api_root);
-        let response = self
+        let req = self
             .http
             .get(&url)
             .basic_auth(&self.email, Some(&self.token))
             .header("Accept", "application/json")
-            .query(&[("query", query), ("maxResults", &max_results.to_string())])
-            .send()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Jira request failed: {e}")))?;
-        check_login(response.headers())?;
-
-        let status = response.status();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Failed to read Jira response: {e}")))?;
-
-        if !status.is_success() {
-            let msg = String::from_utf8_lossy(&bytes).to_string();
-            return Err(ClientError::upstream(format!(
-                "Jira returned {status}: {msg}"
-            )));
-        }
+            .query(&[("query", query), ("maxResults", &max_results.to_string())]);
+        let bytes = self.send(req).await?;
 
         let users: Value = serde_json::from_slice(&bytes)
             .map_err(|e| ClientError::upstream(format!("Invalid JSON from Jira: {e}")))?;
@@ -567,37 +541,27 @@ impl JiraClient {
             encode_path_segment(key)
         );
 
-        let part = multipart::Part::bytes(file_bytes)
-            .file_name(filename.to_string())
-            .mime_str("application/octet-stream")
-            .map_err(|e| ClientError::upstream(format!("Invalid MIME type: {e}")))?;
-
-        let form = multipart::Form::new().part("file", part);
-
-        let response = self
+        // A multipart body cannot be cloned, so the form is rebuilt for every attempt; the bytes are shared.
+        let file = Bytes::from(file_bytes);
+        let size = file.len() as u64;
+        let reply = self
             .http
-            .post(&url)
-            .basic_auth(&self.email, Some(&self.token))
-            .header("Accept", "application/json")
-            .header("X-Atlassian-Token", "no-check")
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Jira attachment upload failed: {e}")))?;
-        check_login(response.headers())?;
-
-        let status = response.status();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Failed to read Jira response: {e}")))?;
-
-        if !status.is_success() {
-            let msg = String::from_utf8_lossy(&bytes).to_string();
-            return Err(ClientError::upstream(format!(
-                "Jira returned {status}: {msg}"
-            )));
-        }
+            .send_rebuilt(transport::JIRA_UPLOAD, || {
+                let part = multipart::Part::stream_with_length(file.clone(), size)
+                    .file_name(filename.to_string())
+                    .mime_str("application/octet-stream")
+                    .map_err(|e| ClientError::upstream(format!("Invalid MIME type: {e}")))?;
+                Ok(self
+                    .http
+                    .post(&url)
+                    .basic_auth(&self.email, Some(&self.token))
+                    .header("Accept", "application/json")
+                    .header("X-Atlassian-Token", "no-check")
+                    .multipart(multipart::Form::new().part("file", part)))
+            })
+            .await?;
+        check_login(&reply.headers)?;
+        let bytes = reply.success()?;
 
         let attachments: Value = serde_json::from_slice(&bytes)
             .map_err(|e| ClientError::upstream(format!("Invalid JSON from Jira: {e}")))?;
@@ -627,26 +591,11 @@ impl JiraClient {
 
         let url = format!("{}/attachment/{}", self.api_root, encode_path_segment(id));
 
-        let response = self
+        let req = self
             .http
             .delete(&url)
-            .basic_auth(&self.email, Some(&self.token))
-            .send()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Jira request failed: {e}")))?;
-        check_login(response.headers())?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|e| ClientError::upstream(format!("Failed to read Jira response: {e}")))?;
-            let msg = String::from_utf8_lossy(&bytes).to_string();
-            return Err(ClientError::upstream(format!(
-                "Jira returned {status}: {msg}"
-            )));
-        }
+            .basic_auth(&self.email, Some(&self.token));
+        self.send(req).await?;
 
         Ok(json!({ "ok": true }))
     }
@@ -853,32 +802,23 @@ impl JiraClient {
         self.post_json_no_content(&url, &payload).await
     }
 
+    /// Every JSON request to Jira: the shared retry path, then the login check, then the status check.
+    async fn send(&self, req: reqwest::RequestBuilder) -> ClientResult<Bytes> {
+        let reply = self.http.send(transport::JIRA, req).await?;
+        check_login(&reply.headers)?;
+        reply.success()
+    }
+
     /// POST that accepts 204 No Content (used by transitions endpoint).
     async fn post_json_no_content(&self, url: &str, payload: &Value) -> ClientResult<Value> {
-        let response = self
+        let req = self
             .http
             .post(url)
             .basic_auth(&self.email, Some(&self.token))
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")
-            .json(payload)
-            .send()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Jira request failed: {e}")))?;
-        check_login(response.headers())?;
-
-        let status = response.status();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Failed to read Jira response: {e}")))?;
-
-        if !status.is_success() {
-            let msg = String::from_utf8_lossy(&bytes).to_string();
-            return Err(ClientError::upstream(format!(
-                "Jira returned {status}: {msg}"
-            )));
-        }
+            .json(payload);
+        let bytes = self.send(req).await?;
 
         if bytes.is_empty() {
             return Ok(json!({ "ok": true }));
@@ -889,88 +829,40 @@ impl JiraClient {
     }
 
     async fn get_json(&self, url: &str) -> ClientResult<Value> {
-        let response = self
+        let req = self
             .http
             .get(url)
             .basic_auth(&self.email, Some(&self.token))
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Jira request failed: {e}")))?;
-        check_login(response.headers())?;
-
-        let status = response.status();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Failed to read Jira response: {e}")))?;
-
-        if !status.is_success() {
-            let msg = String::from_utf8_lossy(&bytes).to_string();
-            return Err(ClientError::upstream(format!(
-                "Jira returned {status}: {msg}"
-            )));
-        }
+            .header("Accept", "application/json");
+        let bytes = self.send(req).await?;
 
         serde_json::from_slice(&bytes)
             .map_err(|e| ClientError::upstream(format!("Invalid JSON from Jira: {e}")))
     }
 
     async fn post_json(&self, url: &str, payload: &Value) -> ClientResult<Value> {
-        let response = self
+        let req = self
             .http
             .post(url)
             .basic_auth(&self.email, Some(&self.token))
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")
-            .json(payload)
-            .send()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Jira request failed: {e}")))?;
-        check_login(response.headers())?;
-
-        let status = response.status();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Failed to read Jira response: {e}")))?;
-
-        if !status.is_success() {
-            let msg = String::from_utf8_lossy(&bytes).to_string();
-            return Err(ClientError::upstream(format!(
-                "Jira returned {status}: {msg}"
-            )));
-        }
+            .json(payload);
+        let bytes = self.send(req).await?;
 
         serde_json::from_slice(&bytes)
             .map_err(|e| ClientError::upstream(format!("Invalid JSON from Jira: {e}")))
     }
 
     async fn put_json(&self, url: &str, payload: &Value) -> ClientResult<Value> {
-        let response = self
+        let req = self
             .http
             .put(url)
             .basic_auth(&self.email, Some(&self.token))
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")
-            .json(payload)
-            .send()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Jira request failed: {e}")))?;
-        check_login(response.headers())?;
-
-        let status = response.status();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Failed to read Jira response: {e}")))?;
-
-        if !status.is_success() {
-            let msg = String::from_utf8_lossy(&bytes).to_string();
-            return Err(ClientError::upstream(format!(
-                "Jira returned {status}: {msg}"
-            )));
-        }
+            .json(payload);
+        let bytes = self.send(req).await?;
 
         // PUT may return empty body on success
         if bytes.is_empty() {

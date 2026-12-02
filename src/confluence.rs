@@ -1,22 +1,23 @@
-use reqwest::Client;
+use axum::body::Bytes;
 use serde_json::{Value, json};
 
 use crate::credentials::AtlassianCredentials;
 use crate::error::{ClientError, ClientResult, check_range};
+use crate::transport::{self, Http};
 
 /// Max characters of `body.storage.value` returned to the model (UTF-8 scalar values, not bytes).
 const MAX_CONFLUENCE_BODY_CHARS: usize = 120_000;
 
 #[derive(Clone)]
 pub struct ConfluenceClient {
-    http: Client,
+    http: Http,
     wiki_api_root: String,
     email: String,
     token: String,
 }
 
 impl ConfluenceClient {
-    pub fn new(http: Client, creds: &AtlassianCredentials) -> Self {
+    pub fn new(http: Http, creds: &AtlassianCredentials) -> Self {
         Self {
             http,
             wiki_api_root: creds.confluence_rest_root(),
@@ -33,27 +34,13 @@ impl ConfluenceClient {
         check_range("limit", u64::from(limit), 1, 100)?;
         let lim = limit;
         let url = format!("{}/search", self.wiki_api_root);
-        let response = self
+        let req = self
             .http
             .get(&url)
             .basic_auth(&self.email, Some(&self.token))
             .header("Accept", "application/json")
-            .query(&[("cql", cql), ("limit", &lim.to_string())])
-            .send()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Confluence request failed: {e}")))?;
-
-        let status = response.status();
-        let bytes = response.bytes().await.map_err(|e| {
-            ClientError::upstream(format!("Failed to read Confluence response: {e}"))
-        })?;
-
-        if !status.is_success() {
-            let msg = String::from_utf8_lossy(&bytes).to_string();
-            return Err(ClientError::upstream(format!(
-                "Confluence returned {status}: {msg}"
-            )));
-        }
+            .query(&[("cql", cql), ("limit", &lim.to_string())]);
+        let bytes = self.send(req).await?;
 
         let raw = parse_body(&bytes)?;
 
@@ -164,28 +151,14 @@ impl ConfluenceClient {
             }
         }
 
-        let response = self
+        let req = self
             .http
             .post(&url)
             .basic_auth(&self.email, Some(&self.token))
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Confluence request failed: {e}")))?;
-
-        let status_code = response.status();
-        let bytes = response.bytes().await.map_err(|e| {
-            ClientError::upstream(format!("Failed to read Confluence response: {e}"))
-        })?;
-
-        if !status_code.is_success() {
-            let msg = String::from_utf8_lossy(&bytes).to_string();
-            return Err(ClientError::upstream(format!(
-                "Confluence returned {status_code}: {msg}"
-            )));
-        }
+            .json(&payload);
+        let bytes = self.send(req).await?;
 
         let raw = parse_body(&bytes)?;
 
@@ -311,28 +284,14 @@ impl ConfluenceClient {
             payload["version"]["message"] = json!(message);
         }
 
-        let response = self
+        let req = self
             .http
             .put(&content_url)
             .basic_auth(&self.email, Some(&self.token))
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Confluence request failed: {e}")))?;
-
-        let status_code = response.status();
-        let bytes = response.bytes().await.map_err(|e| {
-            ClientError::upstream(format!("Failed to read Confluence response: {e}"))
-        })?;
-
-        if !status_code.is_success() {
-            let msg = String::from_utf8_lossy(&bytes).to_string();
-            return Err(ClientError::upstream(format!(
-                "Confluence returned {status_code}: {msg}"
-            )));
-        }
+            .json(&payload);
+        let bytes = self.send(req).await?;
 
         let raw = parse_body(&bytes)?;
         let webui = raw.pointer("/_links/webui").and_then(|w| w.as_str());
@@ -357,27 +316,18 @@ impl ConfluenceClient {
             .unwrap_or(&self.wiki_api_root)
     }
 
+    /// Every request to Confluence: the shared retry path, then the status check.
+    async fn send(&self, req: reqwest::RequestBuilder) -> ClientResult<Bytes> {
+        self.http.send(transport::CONFLUENCE, req).await?.success()
+    }
+
     async fn get_json(&self, url: &str) -> ClientResult<Value> {
-        let response = self
+        let req = self
             .http
             .get(url)
             .basic_auth(&self.email, Some(&self.token))
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Confluence request failed: {e}")))?;
-
-        let status = response.status();
-        let bytes = response.bytes().await.map_err(|e| {
-            ClientError::upstream(format!("Failed to read Confluence response: {e}"))
-        })?;
-
-        if !status.is_success() {
-            let msg = String::from_utf8_lossy(&bytes).to_string();
-            return Err(ClientError::upstream(format!(
-                "Confluence returned {status}: {msg}"
-            )));
-        }
+            .header("Accept", "application/json");
+        let bytes = self.send(req).await?;
 
         parse_body(&bytes)
     }

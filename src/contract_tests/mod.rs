@@ -3,6 +3,7 @@ mod bitbucket;
 mod confluence;
 mod harness;
 mod jira;
+mod retry;
 mod smoke;
 mod snapshot;
 mod upload;

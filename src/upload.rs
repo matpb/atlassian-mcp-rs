@@ -9,10 +9,10 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use http::HeaderMap;
 use rand::Rng;
-use reqwest::Client;
 
 use crate::credentials::AtlassianCredentials;
 use crate::jira::JiraClient;
+use crate::transport::Http;
 
 pub const DEFAULT_TTL: Duration = Duration::from_secs(600);
 pub const MAX_TTL: Duration = Duration::from_secs(3600);
@@ -92,7 +92,7 @@ pub fn upload_path(token: &str) -> String {
 
 #[derive(Clone)]
 pub struct UploadState {
-    pub http: Client,
+    pub http: Http,
     pub tickets: UploadTickets,
     pub max_bytes: usize,
 }

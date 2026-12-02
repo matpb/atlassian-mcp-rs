@@ -1,14 +1,17 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 
-use crate::jira::JiraClient;
+use crate::transport::testing::RecordingPacer;
+use crate::transport::{Http, RetryPolicy};
 use crate::upload::UploadTickets;
 
 /// One request that reached the fake Atlassian server.
@@ -74,17 +77,72 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// One scripted answer of the fake.
 #[derive(Clone)]
-struct Route {
+pub struct Answer {
     status: u16,
     content_type: &'static str,
+    headers: Vec<(String, String)>,
     body: String,
+    hang: bool,
+    cut: bool,
+}
+
+impl Answer {
+    pub fn json(status: u16, body: Value) -> Answer {
+        Answer::new(status, "application/json", body.to_string())
+    }
+
+    pub fn text(status: u16, body: &str) -> Answer {
+        Answer::new(status, "text/plain; charset=utf-8", body.to_string())
+    }
+
+    /// Never answers: the request stays open until the client gives up.
+    pub fn hang() -> Answer {
+        let mut answer = Answer::text(200, "");
+        answer.hang = true;
+        answer
+    }
+
+    /// Sends the headers and part of the body, then drops the connection.
+    pub fn cut_short() -> Answer {
+        let mut answer = Answer::new(200, "application/json", r#"{"values":["#.to_string())
+            .header("Content-Length", "4096");
+        answer.cut = true;
+        answer
+    }
+
+    /// Adds a response header; a `Date` set here replaces the server's own.
+    pub fn header(mut self, name: &str, value: &str) -> Answer {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    fn new(status: u16, content_type: &'static str, body: String) -> Answer {
+        Answer {
+            status,
+            content_type,
+            headers: Vec::new(),
+            body,
+            hang: false,
+            cut: false,
+        }
+    }
+}
+
+/// Answers for one `method path`, given in order; the last one repeats.
+struct Route {
+    answers: Vec<Answer>,
+    served: usize,
 }
 
 #[derive(Default)]
 struct Store {
     routes: HashMap<(String, String), Route>,
     requests: Vec<Recorded>,
+    connections: usize,
+    skips_left: usize,
+    resets_left: usize,
 }
 
 type SharedStore = Arc<Mutex<Store>>;
@@ -101,7 +159,7 @@ impl FakeAtlassian {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind fake Atlassian");
-        let addr = listener.local_addr().expect("fake Atlassian address");
+        let inner = listener.local_addr().expect("fake Atlassian address");
         let store: SharedStore = Arc::new(Mutex::new(Store::default()));
         let app = axum::Router::new()
             .fallback(handle)
@@ -111,6 +169,11 @@ impl FakeAtlassian {
                 .await
                 .expect("serve fake Atlassian");
         });
+        let front = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake Atlassian front door");
+        let addr = front.local_addr().expect("fake Atlassian front address");
+        tokio::spawn(front_door(front, inner, store.clone()));
         FakeAtlassian {
             base_url: format!("http://{addr}"),
             store,
@@ -119,18 +182,39 @@ impl FakeAtlassian {
 
     /// Answers `method path` with a JSON body. A later call for the same pair replaces it.
     pub fn on(&self, method: &str, path: &str, status: u16, body: Value) {
-        self.add_route(method, path, status, "application/json", body.to_string());
+        self.on_sequence(method, path, vec![Answer::json(status, body)]);
     }
 
     /// Answers `method path` with a raw text body; use "" for an empty 204.
     pub fn on_raw(&self, method: &str, path: &str, status: u16, body: &str) {
-        self.add_route(
-            method,
-            path,
-            status,
-            "text/plain; charset=utf-8",
-            body.to_string(),
-        );
+        self.on_sequence(method, path, vec![Answer::text(status, body)]);
+    }
+
+    /// Answers `method path` with `answers` in order; the last one repeats for any further request.
+    pub fn on_sequence(&self, method: &str, path: &str, answers: Vec<Answer>) {
+        assert!(!answers.is_empty(), "a route needs at least one answer");
+        let key = (method.to_ascii_uppercase(), path.to_string());
+        let route = Route { answers, served: 0 };
+        self.store().routes.insert(key, route);
+    }
+
+    /// Resets the next `count` connections as they are accepted, before any request is read.
+    pub fn reset_next_connections(&self, count: usize) {
+        let mut store = self.store();
+        store.skips_left = 0;
+        store.resets_left = count;
+    }
+
+    /// Lets `skip` connections through, then resets the next `count` as they are accepted.
+    pub fn reset_connections_after(&self, skip: usize, count: usize) {
+        let mut store = self.store();
+        store.skips_left = skip;
+        store.resets_left = count;
+    }
+
+    /// Connections accepted so far, reset ones included.
+    pub fn connections(&self) -> usize {
+        self.store().connections
     }
 
     pub fn requests(&self) -> Vec<Recorded> {
@@ -148,27 +232,38 @@ impl FakeAtlassian {
         requests.remove(0)
     }
 
-    fn add_route(
-        &self,
-        method: &str,
-        path: &str,
-        status: u16,
-        content_type: &'static str,
-        body: String,
-    ) {
-        let key = (method.to_ascii_uppercase(), path.to_string());
-        self.store().routes.insert(
-            key,
-            Route {
-                status,
-                content_type,
-                body,
-            },
-        );
-    }
-
     fn store(&self) -> MutexGuard<'_, Store> {
         self.store.lock().expect("fake Atlassian store lock")
+    }
+}
+
+/// Accepts for the fake: resets a connection when a test asked for it, else pipes it to the real listener.
+async fn front_door(front: TcpListener, inner: std::net::SocketAddr, store: SharedStore) {
+    loop {
+        let Ok((mut client, _)) = front.accept().await else {
+            return;
+        };
+        let reset = {
+            let mut store = store.lock().expect("fake Atlassian store lock");
+            store.connections += 1;
+            if store.skips_left > 0 {
+                store.skips_left -= 1;
+                false
+            } else {
+                let reset = store.resets_left > 0;
+                store.resets_left = store.resets_left.saturating_sub(1);
+                reset
+            }
+        };
+        if reset {
+            client.set_zero_linger().expect("zero linger");
+            continue;
+        }
+        tokio::spawn(async move {
+            if let Ok(mut server) = TcpStream::connect(inner).await {
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            }
+        });
     }
 }
 
@@ -183,9 +278,8 @@ async fn handle(State(store): State<SharedStore>, req: Request<Body>) -> Respons
     };
     let method = parts.method.as_str().to_string();
     let path = parts.uri.path().to_string();
-    let route = {
+    let answer = {
         let mut store = store.lock().expect("fake Atlassian store lock");
-        let route = store.routes.get(&(method.clone(), path.clone())).cloned();
         store.requests.push(Recorded {
             method: method.clone(),
             path: path.clone(),
@@ -193,21 +287,80 @@ async fn handle(State(store): State<SharedStore>, req: Request<Body>) -> Respons
             headers: parts.headers,
             body: bytes.to_vec(),
         });
-        route
+        store
+            .routes
+            .get_mut(&(method.clone(), path.clone()))
+            .map(|route| {
+                let answer = route.answers[route.served.min(route.answers.len() - 1)].clone();
+                route.served += 1;
+                answer
+            })
     };
-    match route {
-        Some(r) => respond(r.status, r.content_type, r.body),
-        None => respond(
-            599,
-            "text/plain; charset=utf-8",
-            format!("no fake route for {method} {path}"),
-        ),
+    match answer {
+        Some(answer) if answer.hang => std::future::pending().await,
+        Some(answer) => respond(answer).await,
+        None => {
+            respond(Answer::text(
+                599,
+                &format!("no fake route for {method} {path}"),
+            ))
+            .await
+        }
     }
 }
 
-fn respond(status: u16, content_type: &'static str, body: String) -> Response {
-    let status = StatusCode::from_u16(status).expect("fake route status is 100-999");
-    (status, [(http::header::CONTENT_TYPE, content_type)], body).into_response()
+async fn respond(answer: Answer) -> Response {
+    let status = StatusCode::from_u16(answer.status).expect("fake route status is 100-999");
+    let body = if answer.cut {
+        truncated_body(&answer.body).await
+    } else {
+        Body::from(answer.body)
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static(answer.content_type),
+    );
+    for (name, value) in &answer.headers {
+        response.headers_mut().insert(
+            http::HeaderName::try_from(name.as_str()).expect("fake header name"),
+            http::HeaderValue::try_from(value.as_str()).expect("fake header value"),
+        );
+    }
+    response
+}
+
+/// A body that breaks off: a one-shot upstream sends `prefix` under a longer Content-Length, then closes.
+async fn truncated_body(prefix: &str) -> Body {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind truncated upstream");
+    let addr = listener.local_addr().expect("truncated upstream address");
+    let reply =
+        format!("HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{prefix}");
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept truncated upstream");
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(
+                socket
+                    .read_u8()
+                    .await
+                    .expect("read truncated upstream request"),
+            );
+        }
+        socket
+            .write_all(reply.as_bytes())
+            .await
+            .expect("write truncated upstream reply");
+    });
+    let upstream = reqwest::Client::new()
+        .get(format!("http://{addr}/"))
+        .send()
+        .await
+        .expect("truncated upstream reply");
+    Body::new(reqwest::Body::from(upstream))
 }
 
 /// The real MCP app, with outgoing Atlassian calls pointed at `fake`.
@@ -215,25 +368,59 @@ pub struct Mcp {
     pub base_url: String,
     pub fake: FakeAtlassian,
     client: reqwest::Client,
+    pacer: Arc<RecordingPacer>,
 }
+
+const MAX_UPLOAD: usize = 1024 * 1024;
 
 impl Mcp {
     pub async fn start() -> Mcp {
-        Mcp::start_with_max_upload(1024 * 1024).await
+        Mcp::start_with_max_upload(MAX_UPLOAD).await
     }
 
     pub async fn start_with_max_upload(bytes: usize) -> Mcp {
+        Mcp::launch(
+            RetryPolicy::default(),
+            RecordingPacer::new(0.0),
+            None,
+            bytes,
+        )
+        .await
+    }
+
+    /// Starts with a chosen retry policy and pacer; waits are recorded, never slept.
+    pub async fn start_with_retry(policy: RetryPolicy, pacer: RecordingPacer) -> Mcp {
+        Mcp::launch(policy, pacer, None, MAX_UPLOAD).await
+    }
+
+    /// Starts with `timeout` as the upstream request timeout instead of the production one.
+    pub async fn start_with_timeout(timeout: Duration) -> Mcp {
+        let pacer = RecordingPacer::new(0.0);
+        Mcp::launch(RetryPolicy::default(), pacer, Some(timeout), MAX_UPLOAD).await
+    }
+
+    async fn launch(
+        policy: RetryPolicy,
+        pacer: RecordingPacer,
+        timeout: Option<Duration>,
+        max_upload: usize,
+    ) -> Mcp {
         let fake = FakeAtlassian::start().await;
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind MCP server");
         let base_url = format!("http://{}", listener.local_addr().expect("MCP address"));
-        let http = JiraClient::build_http_client().expect("build HTTP client");
+        let pacer = Arc::new(pacer);
+        let http = match timeout {
+            Some(timeout) => Http::with_timeout(policy, pacer.clone(), timeout),
+            None => Http::with_pacer(policy, pacer.clone()),
+        }
+        .expect("build HTTP client");
         let app = crate::build_app(
             http,
             UploadTickets::default(),
             Some(base_url.clone()),
-            bytes,
+            max_upload,
         );
         tokio::spawn(async move {
             axum::serve(listener, app).await.expect("serve MCP");
@@ -242,7 +429,13 @@ impl Mcp {
             base_url,
             fake,
             client: reqwest::Client::new(),
+            pacer,
         }
+    }
+
+    /// Every wait the retry path asked for, in order.
+    pub fn sleeps(&self) -> Vec<Duration> {
+        self.pacer.sleeps()
     }
 
     /// Sends a JSON-RPC request with all credential headers pointing at the fake.
@@ -286,7 +479,8 @@ impl Mcp {
         panic!("tool {tool} succeeded but an error was expected: {resp:#}");
     }
 
-    async fn call_raw(&self, tool: &str, args: Value) -> Value {
+    /// Calls a tool and returns the whole JSON-RPC response, error or not.
+    pub async fn call_raw(&self, tool: &str, args: Value) -> Value {
         self.rpc("tools/call", json!({"name": tool, "arguments": args}))
             .await
     }

@@ -11,7 +11,7 @@ This codebase is yours: what it's for and how it's built are your call, and you'
 
 ## Commands
 - Build: `cargo build --release`
-- Test, full suite (about 290 tests, under a second): `cargo test`
+- Test, full suite (about 390 tests, under a second): `cargo test`
 - Coverage: `cargo llvm-cov --summary-only --ignore-filename-regex contract_tests`
 - Test, one name filter: `cargo test summary_payload`
 - Lint: `cargo clippy --all-targets -- -D warnings`
@@ -24,16 +24,17 @@ This codebase is yours: what it's for and how it's built are your call, and you'
 ## Layout worth knowing
 - `src/mcp/tools.rs` is the whole MCP surface: param structs, the `#[tool_router]` impl, and every `#[tool]`. Tool bodies stay thin: resolve creds, call a client, serialize.
 - `src/jira.rs`, `src/confluence.rs`, `src/bitbucket.rs` are the HTTP clients; payload builders live there as plain functions so they can be unit tested without a network.
+- `src/transport.rs` is the one send path for all three clients (`Http::send`, `Http::send_rebuilt` for multipart): retries, waits and the status-first error (`Reply::success`). No client calls reqwest's `.send()` itself.
 - `src/credentials.rs` reads the request headers (`X-Atlassian-*`, `X-Bitbucket-*`) from the axum `Parts` extension.
 - `src/upload.rs` serves `/upload/{token}`, the signed one-shot URL behind `jira_get_attachment_upload_url`, outside the MCP protocol.
-- `src/contract_tests/` (test only) runs the real app from `build_app` in `src/main.rs` over HTTP. `harness.rs` has `Mcp` (JSON-RPC calls with stub creds) and `FakeAtlassian` (records requests, scripted replies, 599 for unmatched routes). `fixtures/tools_list.json` is the tools/list snapshot.
+- `src/contract_tests/` (test only) runs the real app from `build_app` in `src/main.rs` over HTTP. `harness.rs` has `Mcp` (JSON-RPC calls with stub creds) and `FakeAtlassian` (records requests, scripted replies and reply sequences with headers, responses cut off mid-body, connection resets, 599 for unmatched routes). Retry waits are recorded by a fake pacer (`Mcp::sleeps`), never slept. `fixtures/tools_list.json` is the tools/list snapshot.
 - A test that asserts behaviour that looks wrong carries a `// Pins current behaviour:` comment; grep for it before changing that behaviour.
 
 ## Conventions
 - New tool: copy the closest existing one (for example `jira_update_description` or `jira_update_summary`) for naming, description wording and output shape.
 - Outputs are slimmed JSON for an LLM, not raw API responses: pick the fields an agent needs.
 - Tool descriptions name the headers the tool requires; agents read them.
-- Missing credential headers return JSON-RPC `-32600` with `reason` `missing_atlassian_credential_headers` or `missing_bitbucket_credential_headers`. Invalid arguments return `-32602` before any request (`ClientError::Invalid` in `src/error.rs`; ranges via `check_range`, never clamp). Upstream failures return `-32603` (`ClientError::Upstream`) with the HTTP status first in the message (`Jira returned 403 Forbidden: ...`); the README "Errors and paging" section documents those shapes, keep them stable.
+- Missing credential headers return JSON-RPC `-32600` with `reason` `missing_atlassian_credential_headers` or `missing_bitbucket_credential_headers`. Invalid arguments return `-32602` before any request (`ClientError::Invalid` in `src/error.rs`; ranges via `check_range`, never clamp). Upstream failures return `-32603` (`ClientError::Upstream`) with the HTTP status first in the message (`Jira returned 403 Forbidden: ...`); a final 429 is `ClientError::RateLimited`, same code, with the wait in the message and in `data` (`retry_after_source` says whether a header named it); the README "Errors and paging" section documents those shapes, keep them stable.
 - Jira rich text is ADF: `content_format` `plain` (default) wraps text in paragraphs, `adf` takes a full ADF document string.
 - Comments are one or two factual lines.
 
@@ -43,9 +44,10 @@ This codebase is yours: what it's for and how it's built are your call, and you'
 - Do not take the upload body as a `Bytes` extractor in `handle_upload`: it buffers the whole body before the token check, so anyone can make the server allocate up to the upload cap with a bogus token. Validate the token first, then read the body with a limit.
 - Upload tickets live in process memory: they vanish on restart and do not work across replicas. Behind a proxy, set `MCP_PUBLIC_URL` (or forward `X-Forwarded-Proto`/`Host`) or the returned URL falls back to the raw `Host` header over plain `http` (`upload::public_origin`).
 - `X-Bitbucket-Username` must be the Atlassian account email. The static `x-bitbucket-api-token-auth` username works for git over HTTPS but the REST API rejects it with 401.
-- Jira Cloud answers a bad email or token as an anonymous user: 200 with empty results on search, 404 on an issue. Every Jira send path calls `check_login` on `X-Seraph-LoginReason` before looking at the status; keep that in any new send path.
+- Jira Cloud answers a bad email or token as an anonymous user: 200 with empty results on search, 404 on an issue. `JiraClient::send` and `add_attachment` call `check_login` on `X-Seraph-LoginReason` before looking at the status; keep that in any new send path.
 - `X-Bitbucket-App-Password` is a legacy alias of `X-Bitbucket-Api-Token`; keep accepting it, existing clients still send it.
-- Do not put Atlassian tokens in `.env`: it only configures bind and logging (`MCP_HOST`, `MCP_PORT`, `MCP_PUBLIC_URL`, `MCP_MAX_UPLOAD_BYTES`, `RUST_LOG`).
+- Do not put Atlassian tokens in `.env`: it only configures bind, uploads, retries and logging (`MCP_HOST`, `MCP_PORT`, `MCP_PUBLIC_URL`, `MCP_MAX_UPLOAD_BYTES`, `MCP_RETRY_*`, `RUST_LOG`).
+- A POST is resent only after a 429 that names its wait, never after 502/503/504 or a broken connection (the first attempt may have been applied). Do not widen `retry_reason` in `src/transport.rs` without a test in `src/contract_tests/retry.rs`.
 
 ## Deeper context
 - Headers, tool list, ADF, errors and paging, Docker quick start -> `README.md`

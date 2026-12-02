@@ -53,7 +53,7 @@ If Bitbucket headers are missing when a Bitbucket tool runs, the server returns 
 
 You can send **both** Atlassian (Jira/Confluence) and Bitbucket headers on every request so all tools work from one client configuration.
 
-### Server process environment (bind only)
+### Server process environment
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -61,6 +61,9 @@ You can send **both** Atlassian (Jira/Confluence) and Bitbucket headers on every
 | `MCP_PORT` | `8432` | HTTP port |
 | `MCP_PUBLIC_URL` | derived from `X-Forwarded-Proto`/`X-Forwarded-Host`/`Host` | Origin agents reach the server at; used to build `jira_get_attachment_upload_url` links. Set it behind a proxy that does not forward those headers. |
 | `MCP_MAX_UPLOAD_BYTES` | `104857600` | Body limit for `PUT /upload/{token}`. |
+| `MCP_RETRY_MAX_ATTEMPTS` | `4` | Sends per Atlassian request, the first one included (1 to 10). `1` turns retries off. |
+| `MCP_RETRY_MAX_WAIT_SECONDS` | `20` | Longest single wait before a retry (1 to 300). When Atlassian asks for more, the call fails at once and reports the wait. |
+| `MCP_RETRY_BUDGET_SECONDS` | `40` | Time one Atlassian request may spend sending and waiting before its last attempt (1 to 600); no retry starts past it. Keep it under your MCP client's tool timeout (60 seconds in several clients). |
 
 Optional: `RUST_LOG` for tracing.
 
@@ -235,17 +238,38 @@ A failed tool call comes back as a JSON-RPC error, not as a result with `isError
 |------|---------|
 | `-32600` | Missing credential headers (`data.reason` names which) |
 | `-32602` | Invalid arguments, rejected before any Atlassian request: blank required values, bad formats, or a limit outside its documented range (`max_results must be between 1 and 100, got 150`). Limits are never silently clamped. |
-| `-32603` | Atlassian refused the request, could not be reached, or sent something unreadable |
+| `-32603` | Atlassian refused the request, could not be reached, or sent something unreadable. A final `429` also carries `data.reason` `rate_limited` and `data.retry_after_seconds`. |
 
 When an upstream API refused the request, the message carries its HTTP status first, so scripts can match it:
 
 | Source | Message shape |
 |--------|---------------|
 | Bitbucket | `Bitbucket returned 404 Not Found: <response body>` |
-| Jira (`jira_search`) | `Jira search/jql failed: Jira returned 429 Too Many Requests: <response body>` |
+| Jira (`jira_search`) | `Jira search/jql failed: Jira returned 429 Too Many Requests: <response body> (rate limited after 4 attempts; retry after 12 seconds)` |
 | Jira (other tools) | `Jira returned 403 Forbidden: <response body>` |
 
 Jira Cloud answers a bad email or API token as an anonymous user, with a status that depends on the endpoint (200 with no results for a search, 404 for an issue). Every Jira tool checks the `X-Seraph-LoginReason` header first and fails with `Jira returned 401 Unauthorized: X-Seraph-LoginReason AUTHENTICATED_FAILED (check email and API token)` instead.
+
+### Rate limits and retries
+
+Rate limits and short outages are retried inside the server, so most of them never reach the agent:
+
+- **`429 Too Many Requests`**: the request is sent again after the wait Atlassian names, read from `Retry-After` (seconds or an HTTP date), else from `X-RateLimit-Reset`. When neither header is there, GET, PUT and DELETE back off for about 1, 2 and 4 seconds with jitter, and a POST is not sent again.
+- **`502`, `503`, `504`**: retried for GET, PUT and DELETE only, after `Retry-After` when the response has one, else after the same backoff. A POST is never sent again after these, because the first attempt may have been applied. That includes `jira_search`, which reads with a POST.
+- **Connection failures**: a connection that is refused, reset or cut off mid-response is retried for GET, PUT and DELETE only. DNS and TLS failures count too, so a mistyped site URL takes about 5 to 9 seconds to report. A request that ran into the 120 second timeout is not sent again.
+- **Limits**: 4 attempts, 20 seconds for one wait, and no new attempt once a request has spent 40 seconds sending and waiting (the `MCP_RETRY_*` variables above). A longer wait is never slept through: the call fails at once, and a `429` says how long to stay away. The limits apply to each Atlassian request, not to the tool call: the last attempt can still run to the 120 second timeout, and a tool that makes several requests (`confluence_update_page` reads the page before it writes) can take longer in total. A client that gives up first does not stop the call, so a write may still land.
+
+When a `429` is final, the message keeps its shape and ends with the wait, and the error carries `data`:
+
+```json
+{
+  "code": -32603,
+  "message": "Jira returned 429 Too Many Requests: <response body> (rate limited after 4 attempts; retry after 12 seconds)",
+  "data": { "reason": "rate_limited", "retry_after_seconds": 12, "retry_after_source": "server" }
+}
+```
+
+`retry_after_source` is `server` when a response header named the wait. If Atlassian named no wait (Bitbucket documents no wait header), it is `backoff`: `retry_after_seconds` is then this server's next backoff step, a lower bound and not a promise, and the note reads `no retry time given, wait at least 8 seconds` (`1 second` for a POST, which was sent once). When a PUT or DELETE fails after a retry, the message ends with `(an earlier attempt failed with 504 Gateway Timeout and may have been applied)`: check the state before repeating the call. `PUT /upload/{token}` answers `502` with the same message text.
 
 Paging: Bitbucket list tools return Bitbucket's `next` link. Pass its `page` value back as `page` (and `ctx` for `bitbucket_list_commits` when present). For `bitbucket_file_history` the page value is an opaque string such as `zxUz`, not a number. `jira_search` pages with `nextPageToken` in cursor mode.
 

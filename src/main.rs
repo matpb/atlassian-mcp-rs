@@ -5,6 +5,7 @@ mod credentials;
 mod error;
 mod jira;
 mod mcp;
+mod transport;
 mod upload;
 
 #[cfg(test)]
@@ -25,8 +26,8 @@ use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
 use config::ServerConfig;
-use jira::JiraClient;
 use mcp::tools::AtlassianMcp;
+use transport::Http;
 use upload::{UploadState, UploadTickets};
 
 #[tokio::main]
@@ -41,7 +42,7 @@ async fn main() {
     let cfg = Arc::new(ServerConfig::from_env());
     tracing::info!(?cfg, "Starting Atlassian MCP (streamable HTTP)");
 
-    let http = JiraClient::build_http_client().expect("build HTTP client");
+    let http = Http::new(cfg.retry.clone()).expect("build HTTP client");
     let app = build_app(
         http,
         UploadTickets::default(),
@@ -66,7 +67,7 @@ async fn main() {
 
 /// Router with the MCP endpoint, the upload endpoint and the health check.
 pub(crate) fn build_app(
-    http: reqwest::Client,
+    http: Http,
     tickets: UploadTickets,
     public_url: Option<String>,
     max_upload_bytes: usize,

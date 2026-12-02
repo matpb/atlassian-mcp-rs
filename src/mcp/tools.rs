@@ -1,5 +1,4 @@
 use http::request::Parts;
-use reqwest::Client;
 use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig as McpServerConfig};
@@ -13,18 +12,19 @@ use crate::confluence::ConfluenceClient;
 use crate::credentials;
 use crate::error::check_range;
 use crate::jira::{self, JiraClient};
+use crate::transport::Http;
 use crate::upload::{self, UploadTickets};
 
 #[derive(Clone)]
 pub struct AtlassianMcp {
-    http: Client,
+    http: Http,
     tickets: UploadTickets,
     public_url: Option<String>,
     tool_router: rmcp::handler::server::tool::ToolRouter<Self>,
 }
 
 impl AtlassianMcp {
-    pub fn new(http: Client, tickets: UploadTickets, public_url: Option<String>) -> Self {
+    pub fn new(http: Http, tickets: UploadTickets, public_url: Option<String>) -> Self {
         let tool_router = Self::tool_router();
         Self {
             http,
@@ -2625,7 +2625,7 @@ mod tests {
     #[test]
     fn get_info_advertises_tools_only_and_names_this_server() {
         let s = AtlassianMcp::new(
-            reqwest::Client::new(),
+            Http::new(crate::transport::RetryPolicy::default()).expect("build HTTP client"),
             crate::upload::UploadTickets::default(),
             None,
         );

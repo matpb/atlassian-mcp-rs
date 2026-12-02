@@ -1,14 +1,15 @@
-use reqwest::Client;
+use axum::body::Bytes;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::credentials::BitbucketCredentials;
 use crate::error::{ClientError, ClientResult, check_range};
+use crate::transport::{self, Http};
 
 #[derive(Clone)]
 pub struct BitbucketClient {
-    http: Client,
+    http: Http,
     api_root: String,
     workspace: String,
     username: String,
@@ -16,7 +17,7 @@ pub struct BitbucketClient {
 }
 
 impl BitbucketClient {
-    pub fn new(http: Client, creds: &BitbucketCredentials) -> Self {
+    pub fn new(http: Http, creds: &BitbucketCredentials) -> Self {
         Self {
             http,
             api_root: creds.api_root_trimmed(),
@@ -357,29 +358,16 @@ impl BitbucketClient {
     ) -> ClientResult<String> {
         let base = self.repo_root(self.workspace(workspace_override), repo_slug)?;
         let url = format!("{base}/pullrequests/{pull_request_id}/diff");
-        let response = self
+        let req = self
             .http
             .get(&url)
             .basic_auth(&self.username, Some(&self.app_password))
             .header(
                 "Accept",
                 "text/x-diff, text/plain, application/json, */*;q=0.1",
-            )
-            .send()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Bitbucket request failed: {e}")))?;
-
-        let status = response.status();
-        let text = response.text().await.map_err(|e| {
-            ClientError::upstream(format!("Failed to read Bitbucket response: {e}"))
-        })?;
-
-        if !status.is_success() {
-            return Err(ClientError::upstream(format!(
-                "Bitbucket returned {status}: {text}"
-            )));
-        }
-        Ok(text)
+            );
+        let bytes = self.send(req).await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     pub async fn get_pull_request_diffstat(
@@ -534,22 +522,7 @@ impl BitbucketClient {
             .basic_auth(&self.username, Some(&self.app_password))
             .header("Accept", "application/json");
 
-        let response = req
-            .send()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Bitbucket request failed: {e}")))?;
-
-        let status = response.status();
-        let bytes = response.bytes().await.map_err(|e| {
-            ClientError::upstream(format!("Failed to read Bitbucket response: {e}"))
-        })?;
-
-        if !status.is_success() {
-            let msg = String::from_utf8_lossy(&bytes).to_string();
-            return Err(ClientError::upstream(format!(
-                "Bitbucket returned {status}: {msg}"
-            )));
-        }
+        let bytes = self.send(req).await?;
         if bytes.is_empty() {
             return Ok(json!({ "ok": true, "deleted": true }));
         }
@@ -566,24 +539,10 @@ impl BitbucketClient {
         commit: &str,
         path: &str,
     ) -> ClientResult<String> {
-        let response = self
-            .get_file_request(workspace_override, repo_slug, commit, path)?
-            .send()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Bitbucket request failed: {e}")))?;
-
-        let status = response.status();
-        let bytes = response.bytes().await.map_err(|e| {
-            ClientError::upstream(format!("Failed to read Bitbucket response: {e}"))
-        })?;
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-
-        if !status.is_success() {
-            return Err(ClientError::upstream(format!(
-                "Bitbucket returned {status}: {text}"
-            )));
-        }
-        Ok(text)
+        let bytes = self
+            .send(self.get_file_request(workspace_override, repo_slug, commit, path)?)
+            .await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     fn get_file_request(
@@ -992,23 +951,13 @@ impl BitbucketClient {
             encode_path_segment(&pipeline),
             encode_path_segment(&step_uuid)
         );
-        let response = self
+        let req = self
             .http
             .get(url)
             .basic_auth(&self.username, Some(&self.app_password))
-            .header("Accept", "application/octet-stream, text/plain, */*;q=0.1")
-            .send()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Bitbucket request failed: {e}")))?;
-        let status = response.status();
-        let text = response.text().await.map_err(|e| {
-            ClientError::upstream(format!("Failed to read Bitbucket response: {e}"))
-        })?;
-        if !status.is_success() {
-            return Err(ClientError::upstream(format!(
-                "Bitbucket returned {status}: {text}"
-            )));
-        }
+            .header("Accept", "application/octet-stream, text/plain, */*;q=0.1");
+        let bytes = self.send(req).await?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         let total_chars = text.chars().count();
         let keep = tail_chars.unwrap_or(20_000).max(1);
         let log = if total_chars > keep {
@@ -1457,23 +1406,13 @@ impl BitbucketClient {
         }))
     }
 
+    /// Every request to Bitbucket: the shared retry path, then the status check.
+    async fn send(&self, req: reqwest::RequestBuilder) -> ClientResult<Bytes> {
+        self.http.send(transport::BITBUCKET, req).await?.success()
+    }
+
     async fn send_json_request(&self, req: reqwest::RequestBuilder) -> ClientResult<Value> {
-        let response = req
-            .send()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Bitbucket request failed: {e}")))?;
-
-        let status = response.status();
-        let bytes = response.bytes().await.map_err(|e| {
-            ClientError::upstream(format!("Failed to read Bitbucket response: {e}"))
-        })?;
-
-        if !status.is_success() {
-            let msg = String::from_utf8_lossy(&bytes).to_string();
-            return Err(ClientError::upstream(format!(
-                "Bitbucket returned {status}: {msg}"
-            )));
-        }
+        let bytes = self.send(req).await?;
 
         if bytes.is_empty() {
             return Ok(json!({ "ok": true }));
@@ -1487,22 +1426,7 @@ impl BitbucketClient {
         &self,
         req: reqwest::RequestBuilder,
     ) -> ClientResult<Value> {
-        let response = req
-            .send()
-            .await
-            .map_err(|e| ClientError::upstream(format!("Bitbucket request failed: {e}")))?;
-
-        let status = response.status();
-        let bytes = response.bytes().await.map_err(|e| {
-            ClientError::upstream(format!("Failed to read Bitbucket response: {e}"))
-        })?;
-
-        if !status.is_success() {
-            let msg = String::from_utf8_lossy(&bytes).to_string();
-            return Err(ClientError::upstream(format!(
-                "Bitbucket returned {status}: {msg}"
-            )));
-        }
+        let bytes = self.send(req).await?;
 
         if bytes.is_empty() {
             return Ok(json!({ "ok": true }));
@@ -1703,7 +1627,10 @@ mod tests {
             "stub_bb_user_001".into(),
             "stub_bb_token_001".into(),
         );
-        BitbucketClient::new(Client::new(), &creds)
+        BitbucketClient::new(
+            Http::new(transport::RetryPolicy::default()).expect("build HTTP client"),
+            &creds,
+        )
     }
 
     fn query_pairs(url: &reqwest::Url) -> Vec<(String, String)> {
