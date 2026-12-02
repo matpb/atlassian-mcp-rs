@@ -544,14 +544,14 @@ impl BitbucketClient {
             ClientError::upstream(format!("Failed to read Bitbucket response: {e}"))
         })?;
 
-        if status == reqwest::StatusCode::NO_CONTENT || bytes.is_empty() {
-            return Ok(json!({ "ok": true, "deleted": true }));
-        }
         if !status.is_success() {
             let msg = String::from_utf8_lossy(&bytes).to_string();
             return Err(ClientError::upstream(format!(
                 "Bitbucket returned {status}: {msg}"
             )));
+        }
+        if bytes.is_empty() {
+            return Ok(json!({ "ok": true, "deleted": true }));
         }
         serde_json::from_slice(&bytes)
             .map_err(|e| ClientError::upstream(format!("Invalid JSON from Bitbucket: {e}")))

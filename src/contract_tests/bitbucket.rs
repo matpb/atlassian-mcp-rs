@@ -1372,6 +1372,25 @@ async fn delete_pull_request_comment_empty_204_is_ok_and_deleted() {
 }
 
 #[tokio::test]
+async fn delete_pull_request_comment_error_with_empty_body_is_an_error() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw(
+        "DELETE",
+        "/2.0/repositories/ws/r/pullrequests/7/comments/55",
+        403,
+        "",
+    );
+
+    let err = mcp
+        .call_err(
+            "bitbucket_delete_pull_request_comment",
+            json!({"repo_slug": "r", "pull_request_id": 7, "comment_id": 55}),
+        )
+        .await;
+    assert_tool_error(&err, "Bitbucket returned 403 Forbidden: ");
+}
+
+#[tokio::test]
 async fn delete_pull_request_comment_json_200_is_passed_through() {
     let mcp = Mcp::start().await;
     mcp.fake.on(
