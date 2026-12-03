@@ -2026,6 +2026,52 @@ impl AtlassianMcp {
     }
 
     #[tool(
+        name = "bitbucket_request_changes",
+        description = "Request changes on a pull request as the authenticated user."
+    )]
+    async fn bitbucket_request_changes(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<BbPrIdParams>,
+    ) -> Result<String, ErrorData> {
+        let creds = Self::resolve_bitbucket(&parts)?;
+        let bb = BitbucketClient::new(self.http.clone(), &creds);
+        let value = bb
+            .request_changes_pull_request(
+                bb_workspace_override(&p.workspace),
+                &p.repo_slug,
+                p.pull_request_id,
+            )
+            .await
+            .map_err(ErrorData::from)?;
+        serde_json::to_string_pretty(&value)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))
+    }
+
+    #[tool(
+        name = "bitbucket_remove_request_changes",
+        description = "Withdraw your request for changes on a pull request."
+    )]
+    async fn bitbucket_remove_request_changes(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<BbPrIdParams>,
+    ) -> Result<String, ErrorData> {
+        let creds = Self::resolve_bitbucket(&parts)?;
+        let bb = BitbucketClient::new(self.http.clone(), &creds);
+        let value = bb
+            .remove_request_changes_pull_request(
+                bb_workspace_override(&p.workspace),
+                &p.repo_slug,
+                p.pull_request_id,
+            )
+            .await
+            .map_err(ErrorData::from)?;
+        serde_json::to_string_pretty(&value)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))
+    }
+
+    #[tool(
         name = "bitbucket_decline_pull_request",
         description = "Decline (reject) a pull request. Optional `message`."
     )]

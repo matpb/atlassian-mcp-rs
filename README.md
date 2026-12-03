@@ -215,6 +215,7 @@ Most tools accept optional `workspace` (overrides `X-Bitbucket-Workspace`) and, 
 | `bitbucket_file_history` | Commits that touched `path` at `commit` (`GET .../filehistory/{commit}/{path}`), Bitbucket JSON unchanged. Optional `pagelen` and `page` (opaque cursor from the `next` link). |
 | `bitbucket_list_pull_request_activity` | PR activity stream. |
 | `bitbucket_approve_pull_request` / `bitbucket_unapprove_pull_request` | Approve or withdraw approval. |
+| `bitbucket_request_changes` / `bitbucket_remove_request_changes` | Request changes or withdraw that request. |
 | `bitbucket_decline_pull_request` | Decline PR; optional `message`. |
 | `bitbucket_merge_pull_request` | Merge; optional `merge_strategy` (`merge_commit`, `squash`, `fast_forward`), `close_source_branch`, `message`. |
 | `bitbucket_list_pipelines` | Pipeline runs, newest first, as a compact summary (build_number, uuid, state, result, ref, commit, trigger, creator, timing, web URL). Optional `target_branch` filters the fetched page; `raw` returns Bitbucket's full objects. |

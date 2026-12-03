@@ -1368,6 +1368,54 @@
     "name": "bitbucket_merge_pull_request"
   },
   {
+    "description": "Withdraw your request for changes on a pull request.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "page": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "pagelen": {
+          "default": null,
+          "description": "Page size (1 to 100).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "pull_request_id": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "repo_slug": {
+          "type": "string"
+        },
+        "workspace": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "repo_slug",
+        "pull_request_id"
+      ],
+      "type": "object"
+    },
+    "name": "bitbucket_remove_request_changes"
+  },
+  {
     "description": "Reply to an existing pull request comment (sets `parent` to `parent_comment_id`).",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1405,6 +1453,54 @@
       "type": "object"
     },
     "name": "bitbucket_reply_pull_request_comment"
+  },
+  {
+    "description": "Request changes on a pull request as the authenticated user.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "page": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "pagelen": {
+          "default": null,
+          "description": "Page size (1 to 100).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "pull_request_id": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "repo_slug": {
+          "type": "string"
+        },
+        "workspace": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "repo_slug",
+        "pull_request_id"
+      ],
+      "type": "object"
+    },
+    "name": "bitbucket_request_changes"
   },
   {
     "description": "Search workspace members by display name or nickname. Returns user UUIDs, display names, and nicknames. Use this to look up reviewer UUIDs before adding them to a pull request.",

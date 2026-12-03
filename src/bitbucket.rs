@@ -707,6 +707,38 @@ impl BitbucketClient {
         self.send_json_request_allow_empty(req).await
     }
 
+    pub async fn request_changes_pull_request(
+        &self,
+        workspace_override: Option<&str>,
+        repo_slug: &str,
+        pull_request_id: u32,
+    ) -> ClientResult<Value> {
+        let base = self.repo_root(self.workspace(workspace_override), repo_slug)?;
+        let url = format!("{base}/pullrequests/{pull_request_id}/request-changes");
+        let req = self
+            .http
+            .post(&url)
+            .basic_auth(&self.username, Some(&self.app_password))
+            .header("Accept", "application/json");
+        self.send_json_request(req).await
+    }
+
+    pub async fn remove_request_changes_pull_request(
+        &self,
+        workspace_override: Option<&str>,
+        repo_slug: &str,
+        pull_request_id: u32,
+    ) -> ClientResult<Value> {
+        let base = self.repo_root(self.workspace(workspace_override), repo_slug)?;
+        let url = format!("{base}/pullrequests/{pull_request_id}/request-changes");
+        let req = self
+            .http
+            .delete(&url)
+            .basic_auth(&self.username, Some(&self.app_password))
+            .header("Accept", "application/json");
+        self.send_json_request_allow_empty(req).await
+    }
+
     pub async fn decline_pull_request(
         &self,
         workspace_override: Option<&str>,

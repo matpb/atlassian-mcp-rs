@@ -1848,6 +1848,71 @@ async fn unapprove_pull_request_204_is_ok_true() {
 }
 
 #[tokio::test]
+async fn request_changes_posts_and_passes_json_through() {
+    let mcp = Mcp::start().await;
+    let payload = json!({"state": "changes_requested", "user": {"display_name": "Test User"}});
+    mcp.fake.on(
+        "POST",
+        "/2.0/repositories/ws/r/pullrequests/7/request-changes",
+        200,
+        payload.clone(),
+    );
+
+    let out = mcp
+        .call(
+            "bitbucket_request_changes",
+            json!({"repo_slug": "r", "pull_request_id": 7}),
+        )
+        .await;
+    assert_eq!(out, payload);
+    let req = mcp.fake.only_request();
+    assert_eq!(req.method, "POST");
+    assert!(req.body.is_empty());
+}
+
+#[tokio::test]
+async fn request_changes_403_reports_status_and_body() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw(
+        "POST",
+        "/2.0/repositories/ws/r/pullrequests/7/request-changes",
+        403,
+        "You cannot request changes on your own pull request",
+    );
+
+    let err = mcp
+        .call_err(
+            "bitbucket_request_changes",
+            json!({"repo_slug": "r", "pull_request_id": 7}),
+        )
+        .await;
+    assert_tool_error(
+        &err,
+        "Bitbucket returned 403 Forbidden: You cannot request changes on your own pull request",
+    );
+}
+
+#[tokio::test]
+async fn remove_request_changes_204_is_ok_true() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw(
+        "DELETE",
+        "/2.0/repositories/ws/r/pullrequests/7/request-changes",
+        204,
+        "",
+    );
+
+    let out = mcp
+        .call(
+            "bitbucket_remove_request_changes",
+            json!({"repo_slug": "r", "pull_request_id": 7}),
+        )
+        .await;
+    assert_eq!(out, json!({"ok": true}));
+    assert_eq!(mcp.fake.only_request().method, "DELETE");
+}
+
+#[tokio::test]
 async fn decline_pull_request_sends_trimmed_message() {
     let mcp = Mcp::start().await;
     let payload = json!({"id": 7, "state": "DECLINED"});
@@ -3435,7 +3500,9 @@ async fn bitbucket_tool_list_matches_the_tools_covered_here() {
         "bitbucket_list_repositories",
         "bitbucket_list_tags",
         "bitbucket_merge_pull_request",
+        "bitbucket_remove_request_changes",
         "bitbucket_reply_pull_request_comment",
+        "bitbucket_request_changes",
         "bitbucket_search_users",
         "bitbucket_stop_pipeline",
         "bitbucket_trigger_pipeline",
@@ -3445,6 +3512,6 @@ async fn bitbucket_tool_list_matches_the_tools_covered_here() {
         "bitbucket_update_pull_request_comment",
     ];
     covered.sort();
-    assert_eq!(covered.len(), 38);
+    assert_eq!(covered.len(), 40);
     assert_eq!(names, covered);
 }
