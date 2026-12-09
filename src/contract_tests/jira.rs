@@ -1032,15 +1032,15 @@ async fn board_issues_board_scope_subtracts_backlog_and_applies_done_filter() {
     let mcp = Mcp::start().await;
     mcp.fake.on(
         "GET",
-        "/rest/agile/1.0/board/7/issue",
+        "/rest/software/1.0/board/7/issue",
         200,
-        json!({"total": 2, "issues": [raw_issue("SWS-1", "On board"), raw_issue("SWS-2", "Also in backlog")]}),
+        json!({"isLast": true, "issues": [raw_issue("SWS-1", "On board"), raw_issue("SWS-2", "Also in backlog")]}),
     );
     mcp.fake.on(
         "GET",
-        "/rest/agile/1.0/board/7/backlog",
+        "/rest/software/1.0/board/7/backlog",
         200,
-        json!({"total": 1, "issues": [raw_issue("SWS-2", "Also in backlog")]}),
+        json!({"isLast": true, "issues": [raw_issue("SWS-2", "Also in backlog")]}),
     );
 
     let out = mcp.call("jira_board_issues", json!({"board_id": 7})).await;
@@ -1054,20 +1054,23 @@ async fn board_issues_board_scope_subtracts_backlog_and_applies_done_filter() {
             "truncated": false
         })
     );
-    let board = requests_to(&mcp, "/rest/agile/1.0/board/7/issue");
-    let backlog = requests_to(&mcp, "/rest/agile/1.0/board/7/backlog");
+    let board = requests_to(&mcp, "/rest/software/1.0/board/7/issue");
+    let backlog = requests_to(&mcp, "/rest/software/1.0/board/7/backlog");
     assert_eq!(board.len(), 1);
     assert_eq!(backlog.len(), 1);
     assert_eq!(
         board[0].query_pairs(),
         q(&[
             ("maxResults", "100"),
-            ("startAt", "0"),
             ("fields", "key,summary,status,issuetype,assignee,updated"),
             ("jql", "statusCategory != Done"),
         ])
     );
     assert_eq!(backlog[0].query_pairs(), board[0].query_pairs());
+    for request in mcp.fake.requests() {
+        assert!(!request.path.contains("/rest/agile/1.0/board/7/issue"));
+        assert!(!request.path.contains("/rest/agile/1.0/board/7/backlog"));
+    }
 }
 
 #[tokio::test]
@@ -1075,9 +1078,9 @@ async fn board_issues_all_scope_with_include_done_keeps_caller_jql() {
     let mcp = Mcp::start().await;
     mcp.fake.on(
         "GET",
-        "/rest/agile/1.0/board/7/issue",
+        "/rest/software/1.0/board/7/issue",
         200,
-        json!({"total": 1, "issues": [raw_issue("SWS-1", "Done work")]}),
+        json!({"isLast": true, "issues": [raw_issue("SWS-1", "Done work")]}),
     );
 
     let out = mcp
@@ -1089,7 +1092,7 @@ async fn board_issues_all_scope_with_include_done_keeps_caller_jql() {
     assert_eq!(out["scope"], "all");
     assert_eq!(out["issues"], json!([slim_issue("SWS-1", "Done work")]));
     let req = mcp.fake.only_request();
-    assert!(req.path.ends_with("/issue"));
+    assert_eq!(req.path, "/rest/software/1.0/board/7/issue");
     assert_eq!(
         req.query_pairs().last(),
         Some(&(
@@ -1104,9 +1107,9 @@ async fn board_issues_backlog_scope_puts_done_filter_before_order_by() {
     let mcp = Mcp::start().await;
     mcp.fake.on(
         "GET",
-        "/rest/agile/1.0/board/7/backlog",
+        "/rest/software/1.0/board/7/backlog",
         200,
-        json!({"total": 0, "issues": []}),
+        json!({"isLast": true, "issues": []}),
     );
 
     let out = mcp
@@ -1133,9 +1136,9 @@ async fn board_issues_paging_applies_to_final_list_and_rejects_bad_max() {
     let mcp = Mcp::start().await;
     mcp.fake.on(
         "GET",
-        "/rest/agile/1.0/board/7/issue",
+        "/rest/software/1.0/board/7/issue",
         200,
-        json!({"total": 3, "issues": [
+        json!({"isLast": true, "issues": [
             raw_issue("SWS-1", "First"),
             raw_issue("SWS-2", "Second"),
             raw_issue("SWS-3", "Third")
@@ -1185,14 +1188,84 @@ async fn board_issues_invalid_scope_is_rejected_before_request() {
 }
 
 #[tokio::test]
-async fn board_issues_reports_truncation_after_fifty_pages() {
+async fn board_issues_follows_next_page_token_until_is_last() {
     let mcp = Mcp::start().await;
-    // Every page returns one issue and claims 200 in total, so the 50-page cap cuts it off.
+    mcp.fake.on_sequence(
+        "GET",
+        "/rest/software/1.0/board/7/issue",
+        vec![
+            Answer::json(
+                200,
+                json!({"isLast": false, "nextPageToken": "a+b/c=", "issues": [raw_issue("SWS-1", "First")]}),
+            ),
+            Answer::json(
+                200,
+                json!({"isLast": true, "issues": [raw_issue("SWS-2", "Second")]}),
+            ),
+        ],
+    );
+
+    let out = mcp
+        .call("jira_board_issues", json!({"board_id": 7, "scope": "all"}))
+        .await;
+    assert_eq!(
+        out["issues"],
+        json!([slim_issue("SWS-1", "First"), slim_issue("SWS-2", "Second")])
+    );
+    assert_eq!(out["truncated"], false);
+
+    let requests = mcp.fake.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        !requests[0]
+            .query_pairs()
+            .iter()
+            .any(|(k, _)| k == "nextPageToken")
+    );
+    let second = requests[1].query.as_deref().unwrap_or_default();
+    assert!(
+        second.contains("nextPageToken=a%2Bb%2Fc%3D"),
+        "second page query was {second}"
+    );
+    assert_eq!(
+        requests[1].query_pairs().last(),
+        Some(&("nextPageToken".to_string(), "a+b/c=".to_string()))
+    );
+    for request in &requests {
+        assert!(!request.query_pairs().iter().any(|(k, _)| k == "startAt"));
+    }
+}
+
+#[tokio::test]
+async fn board_issues_stops_when_token_missing() {
+    let mcp = Mcp::start().await;
     mcp.fake.on(
         "GET",
-        "/rest/agile/1.0/board/7/issue",
+        "/rest/software/1.0/board/7/issue",
         200,
-        json!({"total": 200, "issues": [raw_issue("SWS-9", "Looping")]}),
+        json!({"isLast": false, "issues": [raw_issue("SWS-1", "One")]}),
+    );
+
+    let out = mcp
+        .call("jira_board_issues", json!({"board_id": 7, "scope": "all"}))
+        .await;
+    assert_eq!(out["issues"], json!([slim_issue("SWS-1", "One")]));
+    assert_eq!(out["truncated"], false);
+    assert_eq!(
+        requests_to(&mcp, "/rest/software/1.0/board/7/issue").len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn board_issues_reports_truncation_after_fifty_pages() {
+    let mcp = Mcp::start().await;
+    // Every page is full and has a next token, so the 50-page cap cuts it off.
+    mcp.fake.on(
+        "GET",
+        "/rest/software/1.0/board/7/issue",
+        200,
+        json!({"isLast": false, "nextPageToken": "more", "issues": [raw_issue("SWS-9", "Looping")]}),
     );
 
     let out = mcp
@@ -1208,15 +1281,15 @@ async fn board_issues_board_scope_truncation_is_an_error() {
     let mcp = Mcp::start().await;
     mcp.fake.on(
         "GET",
-        "/rest/agile/1.0/board/7/issue",
+        "/rest/software/1.0/board/7/issue",
         200,
-        json!({"total": 200, "issues": [raw_issue("SWS-9", "Looping")]}),
+        json!({"isLast": false, "nextPageToken": "more", "issues": [raw_issue("SWS-9", "Looping")]}),
     );
     mcp.fake.on(
         "GET",
-        "/rest/agile/1.0/board/7/backlog",
+        "/rest/software/1.0/board/7/backlog",
         200,
-        json!({"total": 0, "issues": []}),
+        json!({"isLast": true, "issues": []}),
     );
 
     let err = mcp

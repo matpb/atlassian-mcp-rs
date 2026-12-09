@@ -18,6 +18,7 @@ pub struct JiraClient {
     http: Http,
     api_root: String,
     agile_root: String,
+    software_root: String,
     email: String,
     token: String,
 }
@@ -28,6 +29,7 @@ impl JiraClient {
             http,
             api_root: creds.jira_rest_v3_root(),
             agile_root: creds.agile_root(),
+            software_root: creds.software_root(),
             email: creds.email.clone(),
             token: creds.api_token.clone(),
         }
@@ -375,8 +377,8 @@ impl JiraClient {
         self.get_json(&url).await
     }
 
-    /// `/board/{id}/issue` also includes backlog issues (Jira API quirk).
-    /// Returns (issues, truncated) -- truncated means MAX_PAGES cut it off before `total`.
+    /// Pages a board's `issue` or `backlog` list on the software API; the `issue` list also includes backlog issues.
+    /// Returns (issues, truncated): truncated means MAX_PAGES ended paging while more pages were left.
     pub async fn paginate_board_endpoint(
         &self,
         board_id: u64,
@@ -387,43 +389,44 @@ impl JiraClient {
         const MAX_PAGES: u32 = 50;
 
         let mut collected: Vec<Value> = Vec::new();
-        let mut start_at: u32 = 0;
-        let mut total: Option<u64> = None;
+        let mut next_token: Option<String> = None;
+        let mut more = false;
 
         for _ in 0..MAX_PAGES {
             let mut url = format!(
-                "{}/board/{}/{}?maxResults={}&startAt={}&fields=key,summary,status,issuetype,assignee,updated",
-                self.agile_root, board_id, endpoint, PAGE_SIZE, start_at
+                "{}/board/{}/{}?maxResults={}&fields=key,summary,status,issuetype,assignee,updated",
+                self.software_root, board_id, endpoint, PAGE_SIZE
             );
             if let Some(j) = jql {
                 url.push_str(&format!("&jql={}", encode_path_segment(j)));
             }
+            if let Some(token) = &next_token {
+                url.push_str(&format!("&nextPageToken={}", encode_path_segment(token)));
+            }
 
             let raw: Value = self.get_json(&url).await?;
-            if total.is_none() {
-                total = raw.get("total").and_then(|t| t.as_u64());
-            }
             let issues = raw
                 .get("issues")
                 .and_then(|i| i.as_array())
                 .cloned()
                 .unwrap_or_default();
-            let page_len = issues.len() as u32;
+            let page_len = issues.len();
             collected.extend(issues);
 
-            if page_len == 0 {
-                break;
-            }
-            start_at += page_len;
-
-            if total.is_some_and(|t| collected.len() as u64 >= t) {
+            let is_last = raw.get("isLast").and_then(Value::as_bool).unwrap_or(false);
+            let token = raw
+                .get("nextPageToken")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string);
+            more = !is_last && page_len > 0 && token.is_some();
+            next_token = token;
+            if !more {
                 break;
             }
         }
 
-        let truncated = total.is_some_and(|t| (collected.len() as u64) < t);
-
-        Ok((collected, truncated))
+        Ok((collected, more))
     }
 
     /// Move issues from the backlog onto a board. POST /rest/agile/1.0/board/{id}/issue. 204 on success.
