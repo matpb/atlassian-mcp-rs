@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
@@ -8,7 +9,7 @@ use base64::Engine;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-use super::harness::{Mcp, Recorded};
+use super::harness::{Answer, Mcp, Recorded};
 
 const ISSUE: &str = "/rest/api/3/issue/SWS-1";
 const ISSUE_COMMENTS: &str = "/rest/api/3/issue/SWS-1/comment";
@@ -1349,6 +1350,711 @@ async fn move_to_backlog_posts_board_scoped_endpoint() {
     let req = mcp.fake.only_request();
     assert_eq!(req.path, "/rest/agile/1.0/backlog/7/issue");
     assert_eq!(req.json(), json!({"issues": ["SWS-1", "SWS-2"]}));
+}
+
+// ---- jira_list_sprints / jira_move_to_sprint ----
+
+const SPRINT_ISSUE: &str = "/rest/agile/1.0/sprint/29/issue";
+const RANK: &str = "/rest/agile/1.0/issue/rank";
+
+#[tokio::test]
+async fn list_sprints_defaults_to_active_and_future_and_slims_values() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on(
+        "GET",
+        "/rest/agile/1.0/board/7/sprint",
+        200,
+        json!({"maxResults": 50, "startAt": 0, "total": 2, "isLast": true, "values": [
+            {
+                "id": 101,
+                "self": "https://example.invalid/rest/agile/1.0/sprint/101",
+                "state": "active",
+                "name": "Sprint 1",
+                "startDate": "2027-01-04T00:00:00.000Z",
+                "endDate": "2027-01-18T00:00:00.000Z",
+                "originBoardId": 7,
+                "goal": ""
+            },
+            {
+                "id": 102,
+                "self": "https://example.invalid/rest/agile/1.0/sprint/102",
+                "state": "future",
+                "name": "Sprint 2",
+                "startDate": "2027-01-18T00:00:00.000Z",
+                "endDate": "2027-02-01T00:00:00.000Z",
+                "originBoardId": 7
+            }
+        ]}),
+    );
+
+    let out = mcp.call("jira_list_sprints", json!({"board_id": 7})).await;
+    assert_eq!(
+        out,
+        json!({
+            "board_id": 7,
+            "sprints": [
+                {
+                    "id": 101,
+                    "name": "Sprint 1",
+                    "state": "active",
+                    "start_date": "2027-01-04T00:00:00.000Z",
+                    "end_date": "2027-01-18T00:00:00.000Z",
+                    "goal": ""
+                },
+                {
+                    "id": 102,
+                    "name": "Sprint 2",
+                    "state": "future",
+                    "start_date": "2027-01-18T00:00:00.000Z",
+                    "end_date": "2027-02-01T00:00:00.000Z",
+                    "goal": null
+                }
+            ],
+            "is_last": true,
+            "start_at": 0
+        })
+    );
+    let req = mcp.fake.only_request();
+    assert_eq!(req.method, "GET");
+    assert_eq!(req.path, "/rest/agile/1.0/board/7/sprint");
+    assert_eq!(
+        req.query_pairs(),
+        q(&[
+            ("state", "active,future"),
+            ("maxResults", "50"),
+            ("startAt", "0")
+        ])
+    );
+}
+
+#[tokio::test]
+async fn list_sprints_passes_custom_state_and_paging() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on(
+        "GET",
+        "/rest/agile/1.0/board/7/sprint",
+        200,
+        json!({"maxResults": 5, "startAt": 10, "isLast": false, "values": []}),
+    );
+
+    let out = mcp
+        .call(
+            "jira_list_sprints",
+            json!({"board_id": 7, "state": " closed , active", "max_results": 5, "start_at": 10}),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({"board_id": 7, "sprints": [], "is_last": false, "start_at": 10})
+    );
+    assert_eq!(
+        mcp.fake.only_request().query_pairs(),
+        q(&[
+            ("state", "closed,active"),
+            ("maxResults", "5"),
+            ("startAt", "10")
+        ])
+    );
+}
+
+#[tokio::test]
+async fn list_sprints_rejects_bad_state_and_out_of_range_max_before_request() {
+    let mcp = Mcp::start().await;
+    for bad in ["", "open", "active,,future", "Active"] {
+        let err = mcp
+            .call_err("jira_list_sprints", json!({"board_id": 7, "state": bad}))
+            .await;
+        assert_eq!(err["code"], -32602, "{bad:?}");
+        assert_eq!(
+            err["message"],
+            format!(
+                "state must be a comma-separated list of active, future, closed; got \"{bad}\""
+            ),
+            "{bad:?}"
+        );
+    }
+    for bad in [0, 51] {
+        let err = mcp
+            .call_err(
+                "jira_list_sprints",
+                json!({"board_id": 7, "max_results": bad}),
+            )
+            .await;
+        assert_eq!(err["code"], -32602);
+        assert_eq!(
+            err["message"],
+            format!("max_results must be between 1 and 50, got {bad}")
+        );
+    }
+    assert!(mcp.fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn list_sprints_board_without_sprints_reports_jira_400() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw(
+        "GET",
+        "/rest/agile/1.0/board/7/sprint",
+        400,
+        r#"{"errorMessages":["The board does not support sprints"],"errors":{}}"#,
+    );
+
+    let err = mcp
+        .call_err("jira_list_sprints", json!({"board_id": 7}))
+        .await;
+    assert_eq!(err["code"], -32603);
+    assert_eq!(
+        err["message"],
+        r#"Jira returned 400 Bad Request: {"errorMessages":["The board does not support sprints"],"errors":{}}"#
+    );
+}
+
+#[tokio::test]
+async fn list_sprints_bad_max_is_rejected_without_credentials() {
+    let mcp = Mcp::start().await;
+    for bad in [0, 51] {
+        let resp = mcp
+            .rpc_without_creds(
+                "tools/call",
+                json!({"name": "jira_list_sprints", "arguments": {"board_id": 7, "max_results": bad}}),
+            )
+            .await;
+        assert_eq!(resp["error"]["code"], -32602, "{bad}");
+        assert_eq!(
+            resp["error"]["message"],
+            format!("max_results must be between 1 and 50, got {bad}"),
+            "{bad}"
+        );
+    }
+    assert!(mcp.fake.requests().is_empty());
+}
+
+fn sprint_search_reply(keys: &[&str]) -> Answer {
+    let issues: Vec<Value> = keys.iter().map(|key| json!({"key": key})).collect();
+    Answer::json(200, json!({"total": issues.len(), "issues": issues}))
+}
+
+/// Body of one `search/jql` call with the given JQL and page size.
+fn search_body(jql: &str, max_results: u32) -> Value {
+    json!({"jql": jql, "maxResults": max_results, "fields": ["key"]})
+}
+
+/// Body of the exit barrier for sprint 29: the bottom-ranked issue, one per page.
+fn bottom_body() -> Value {
+    search_body("sprint = 29 ORDER BY Rank DESC", 1)
+}
+
+const SORT_WARNING: &str = "Jira's search index had not shown the new order after 20 checks; ranking used what it could see. If another issue was added to this sprint moments ago, call again with the same keys to re-rank.";
+
+#[tokio::test]
+async fn move_to_sprint_adds_then_ranks_after_last_other_issue() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw("POST", SPRINT_ISSUE, 204, "");
+    mcp.fake.on_sequence(
+        "POST",
+        SEARCH_JQL,
+        vec![
+            sprint_search_reply(&["SWS-9"]),
+            sprint_search_reply(&["SWS-2"]),
+        ],
+    );
+    mcp.fake.on_raw("PUT", RANK, 204, "");
+
+    let out = mcp
+        .call(
+            "jira_move_to_sprint",
+            json!({"sprint_id": 29, "issue_keys": ["SWS-1", "SWS-2"]}),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["SWS-1", "SWS-2"], "ranked_after": "SWS-9"})
+    );
+
+    let requests = mcp.fake.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, SPRINT_ISSUE);
+    assert_eq!(requests[0].json(), json!({"issues": ["SWS-1", "SWS-2"]}));
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].path, SEARCH_JQL);
+    assert_eq!(
+        requests[1].json(),
+        search_body(
+            r#"sprint = 29 AND key not in ("SWS-1", "SWS-2") ORDER BY Rank DESC"#,
+            1
+        )
+    );
+    assert_eq!(requests[2].method, "PUT");
+    assert_eq!(requests[2].path, RANK);
+    assert_eq!(
+        requests[2].json(),
+        json!({"issues": ["SWS-1", "SWS-2"], "rankAfterIssue": "SWS-9"})
+    );
+    assert_eq!(requests[3].method, "POST");
+    assert_eq!(requests[3].path, SEARCH_JQL);
+    assert_eq!(requests[3].json(), bottom_body());
+    assert!(mcp.sleeps().is_empty());
+}
+
+#[tokio::test]
+async fn move_to_sprint_single_key_into_empty_sprint_skips_rank() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw("POST", SPRINT_ISSUE, 204, "");
+    mcp.fake.on_sequence(
+        "POST",
+        SEARCH_JQL,
+        vec![sprint_search_reply(&[]), sprint_search_reply(&["SWS-1"])],
+    );
+
+    let out = mcp
+        .call(
+            "jira_move_to_sprint",
+            json!({"sprint_id": 29, "issue_keys": ["SWS-1"]}),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["SWS-1"], "ranked_after": null})
+    );
+
+    let requests = mcp.fake.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].path, SEARCH_JQL);
+    assert_eq!(
+        requests[1].json(),
+        search_body(
+            r#"sprint = 29 AND key not in ("SWS-1") ORDER BY Rank DESC"#,
+            1
+        )
+    );
+    assert_eq!(requests[2].path, SEARCH_JQL);
+    assert_eq!(requests[2].json(), bottom_body());
+}
+
+#[tokio::test]
+async fn move_to_sprint_many_keys_into_empty_sprint_ranks_behind_first() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw("POST", SPRINT_ISSUE, 204, "");
+    mcp.fake.on_sequence(
+        "POST",
+        SEARCH_JQL,
+        vec![sprint_search_reply(&[]), sprint_search_reply(&["SWS-2"])],
+    );
+    mcp.fake.on_raw("PUT", RANK, 204, "");
+
+    let out = mcp
+        .call(
+            "jira_move_to_sprint",
+            json!({"sprint_id": 29, "issue_keys": ["SWS-3", "SWS-1", "SWS-2"]}),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["SWS-3", "SWS-1", "SWS-2"], "ranked_after": "SWS-3"})
+    );
+
+    let requests = mcp.fake.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[2].method, "PUT");
+    assert_eq!(requests[2].path, RANK);
+    assert_eq!(
+        requests[2].json(),
+        json!({"issues": ["SWS-1", "SWS-2"], "rankAfterIssue": "SWS-3"})
+    );
+    assert_eq!(requests[3].json(), bottom_body());
+}
+
+#[tokio::test]
+async fn move_to_sprint_rejects_empty_blank_and_fifty_one_keys_before_request() {
+    let mcp = Mcp::start().await;
+    let empty = mcp
+        .call_err(
+            "jira_move_to_sprint",
+            json!({"sprint_id": 29, "issue_keys": []}),
+        )
+        .await;
+    assert_eq!(empty["code"], -32602);
+    assert_eq!(empty["message"], "issue_keys must not be empty");
+
+    let blank = mcp
+        .call_err(
+            "jira_move_to_sprint",
+            json!({"sprint_id": 29, "issue_keys": ["SWS-1", "  "]}),
+        )
+        .await;
+    assert_eq!(blank["code"], -32602);
+    assert_eq!(blank["message"], "issue_keys[1] must not be blank");
+
+    let too_many: Vec<String> = (1..=51).map(|n| format!("SWS-{n}")).collect();
+    let over = mcp
+        .call_err(
+            "jira_move_to_sprint",
+            json!({"sprint_id": 29, "issue_keys": too_many}),
+        )
+        .await;
+    assert_eq!(over["code"], -32602);
+    assert_eq!(
+        over["message"],
+        "issue_keys has 51 entries; Jira caps this endpoint at 50 per call"
+    );
+    assert!(mcp.fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn move_to_sprint_drops_repeated_keys() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw("POST", SPRINT_ISSUE, 204, "");
+    mcp.fake.on_sequence(
+        "POST",
+        SEARCH_JQL,
+        vec![
+            sprint_search_reply(&["SWS-9"]),
+            sprint_search_reply(&["SWS-2"]),
+        ],
+    );
+    mcp.fake.on_raw("PUT", RANK, 204, "");
+
+    let out = mcp
+        .call(
+            "jira_move_to_sprint",
+            json!({"sprint_id": 29, "issue_keys": ["SWS-1", "SWS-2", "SWS-1"]}),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["SWS-1", "SWS-2"], "ranked_after": "SWS-9"})
+    );
+
+    let requests = mcp.fake.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].json(), json!({"issues": ["SWS-1", "SWS-2"]}));
+    assert_eq!(
+        requests[1].json(),
+        search_body(
+            r#"sprint = 29 AND key not in ("SWS-1", "SWS-2") ORDER BY Rank DESC"#,
+            1
+        )
+    );
+    assert_eq!(
+        requests[2].json(),
+        json!({"issues": ["SWS-1", "SWS-2"], "rankAfterIssue": "SWS-9"})
+    );
+    assert_eq!(requests[3].json(), bottom_body());
+}
+
+#[tokio::test]
+async fn move_to_sprint_drops_case_insensitive_repeats() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw("POST", SPRINT_ISSUE, 204, "");
+    mcp.fake.on_sequence(
+        "POST",
+        SEARCH_JQL,
+        vec![
+            sprint_search_reply(&["SWS-9"]),
+            sprint_search_reply(&["SWS-1"]),
+        ],
+    );
+    mcp.fake.on_raw("PUT", RANK, 204, "");
+
+    let out = mcp
+        .call(
+            "jira_move_to_sprint",
+            json!({"sprint_id": 29, "issue_keys": ["SWS-1", "sws-1"]}),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["SWS-1"], "ranked_after": "SWS-9"})
+    );
+
+    let requests = mcp.fake.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].json(), json!({"issues": ["SWS-1"]}));
+    assert_eq!(
+        requests[1].json(),
+        search_body(
+            r#"sprint = 29 AND key not in ("SWS-1") ORDER BY Rank DESC"#,
+            1
+        )
+    );
+    assert_eq!(
+        requests[2].json(),
+        json!({"issues": ["SWS-1"], "rankAfterIssue": "SWS-9"})
+    );
+    assert_eq!(requests[3].json(), bottom_body());
+}
+
+#[tokio::test]
+async fn move_to_sprint_barrier_matches_case_and_numeric_id() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw("POST", SPRINT_ISSUE, 204, "");
+    mcp.fake.on_sequence(
+        "POST",
+        SEARCH_JQL,
+        vec![
+            sprint_search_reply(&[]),
+            sprint_search_reply(&["SWS-5"]),
+            sprint_search_reply(&[]),
+            Answer::json(200, json!({"issues": [{"id": "10005", "key": "SWS-5"}]})),
+        ],
+    );
+
+    let by_key = mcp
+        .call(
+            "jira_move_to_sprint",
+            json!({"sprint_id": 29, "issue_keys": ["sws-5"]}),
+        )
+        .await;
+    assert_eq!(
+        by_key,
+        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["sws-5"], "ranked_after": null})
+    );
+    let by_id = mcp
+        .call(
+            "jira_move_to_sprint",
+            json!({"sprint_id": 29, "issue_keys": ["10005"]}),
+        )
+        .await;
+    assert_eq!(
+        by_id,
+        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["10005"], "ranked_after": null})
+    );
+
+    let requests = mcp.fake.requests();
+    assert_eq!(requests.len(), 6);
+    assert_eq!(requests[2].json(), bottom_body());
+    assert_eq!(requests[5].json(), bottom_body());
+    assert!(mcp.sleeps().is_empty());
+}
+
+#[tokio::test]
+async fn move_to_sprint_unknown_sprint_stops_after_404() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw(
+        "POST",
+        "/rest/agile/1.0/sprint/999/issue",
+        404,
+        r#"{"errorMessages":["We could not find the sprint"],"errors":{}}"#,
+    );
+
+    let err = mcp
+        .call_err(
+            "jira_move_to_sprint",
+            json!({"sprint_id": 999, "issue_keys": ["SWS-1"]}),
+        )
+        .await;
+    assert_eq!(err["code"], -32603);
+    assert_eq!(
+        err["message"],
+        r#"Jira returned 404 Not Found: {"errorMessages":["We could not find the sprint"],"errors":{}}"#
+    );
+    let req = mcp.fake.only_request();
+    assert_eq!(req.method, "POST");
+    assert_eq!(req.path, "/rest/agile/1.0/sprint/999/issue");
+}
+
+#[tokio::test]
+async fn move_to_sprint_barrier_error_says_issues_were_added() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw("POST", SPRINT_ISSUE, 204, "");
+    mcp.fake.on_sequence(
+        "POST",
+        SEARCH_JQL,
+        vec![sprint_search_reply(&[]), Answer::text(500, "boom")],
+    );
+
+    let err = mcp
+        .call_err(
+            "jira_move_to_sprint",
+            json!({"sprint_id": 29, "issue_keys": ["SWS-1"]}),
+        )
+        .await;
+    assert_eq!(err["code"], -32603);
+    assert_eq!(
+        err["message"],
+        "issues were added to sprint 29 and ranked, but confirming the new order failed: Jira returned 500 Internal Server Error: boom"
+    );
+    assert_eq!(mcp.fake.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn move_to_sprint_lookup_failure_says_issues_were_added() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw("POST", SPRINT_ISSUE, 204, "");
+    mcp.fake
+        .on_sequence("POST", SEARCH_JQL, vec![Answer::text(500, "boom")]);
+
+    let err = mcp
+        .call_err(
+            "jira_move_to_sprint",
+            json!({"sprint_id": 29, "issue_keys": ["SWS-1"]}),
+        )
+        .await;
+    assert_eq!(err["code"], -32603);
+    assert_eq!(
+        err["message"],
+        "issues were added to sprint 29 but not ranked to the bottom: Jira returned 500 Internal Server Error: boom"
+    );
+    assert_eq!(mcp.fake.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn move_to_sprint_rank_failure_says_issues_were_added() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw("POST", SPRINT_ISSUE, 204, "");
+    mcp.fake
+        .on_sequence("POST", SEARCH_JQL, vec![sprint_search_reply(&["SWS-9"])]);
+    mcp.fake.on_raw(
+        "PUT",
+        RANK,
+        400,
+        r#"{"errorMessages":[],"errors":{"SWS-404":"Issue does not exist or you do not have permission to see it."}}"#,
+    );
+
+    let err = mcp
+        .call_err(
+            "jira_move_to_sprint",
+            json!({"sprint_id": 29, "issue_keys": ["SWS-1"]}),
+        )
+        .await;
+    assert_eq!(err["code"], -32603);
+    assert_eq!(
+        err["message"],
+        r#"issues were added to sprint 29 but not ranked to the bottom: Jira returned 400 Bad Request: {"errorMessages":[],"errors":{"SWS-404":"Issue does not exist or you do not have permission to see it."}}"#
+    );
+    assert_eq!(mcp.fake.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn move_to_sprint_rank_partial_207_reports_failed_key() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw("POST", SPRINT_ISSUE, 204, "");
+    mcp.fake
+        .on_sequence("POST", SEARCH_JQL, vec![sprint_search_reply(&["SWS-9"])]);
+    mcp.fake.on_raw(
+        "PUT",
+        RANK,
+        207,
+        r#"{"entries":[{"issueId":1,"issueKey":"SWS-1","status":200},{"issueId":2,"issueKey":"SWS-2","status":400,"errors":["msg"]}]}"#,
+    );
+
+    let err = mcp
+        .call_err(
+            "jira_move_to_sprint",
+            json!({"sprint_id": 29, "issue_keys": ["SWS-1", "SWS-2"]}),
+        )
+        .await;
+    assert_eq!(err["code"], -32603);
+    assert_eq!(
+        err["message"],
+        "issues were added to sprint 29 but not ranked to the bottom: Jira could not rank SWS-2: msg"
+    );
+}
+
+#[tokio::test]
+async fn move_to_sprint_rank_207_all_ok_succeeds() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw("POST", SPRINT_ISSUE, 204, "");
+    mcp.fake.on_sequence(
+        "POST",
+        SEARCH_JQL,
+        vec![
+            sprint_search_reply(&["SWS-9"]),
+            sprint_search_reply(&["SWS-2"]),
+        ],
+    );
+    mcp.fake.on_raw(
+        "PUT",
+        RANK,
+        207,
+        r#"{"entries":[{"issueId":1,"issueKey":"SWS-1","status":200},{"issueId":2,"issueKey":"SWS-2","status":200}]}"#,
+    );
+
+    let out = mcp
+        .call(
+            "jira_move_to_sprint",
+            json!({"sprint_id": 29, "issue_keys": ["SWS-1", "SWS-2"]}),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["SWS-1", "SWS-2"], "ranked_after": "SWS-9"})
+    );
+    assert_eq!(mcp.fake.requests().len(), 4);
+}
+
+#[tokio::test]
+async fn move_to_sprint_waits_until_search_shows_new_bottom() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw("POST", SPRINT_ISSUE, 204, "");
+    mcp.fake.on_sequence(
+        "POST",
+        SEARCH_JQL,
+        vec![
+            sprint_search_reply(&["SWS-9"]),
+            sprint_search_reply(&["SWS-8"]),
+            sprint_search_reply(&["SWS-9"]),
+            sprint_search_reply(&["SWS-1"]),
+        ],
+    );
+    mcp.fake.on_raw("PUT", RANK, 204, "");
+
+    let out = mcp
+        .call(
+            "jira_move_to_sprint",
+            json!({"sprint_id": 29, "issue_keys": ["SWS-1"]}),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["SWS-1"], "ranked_after": "SWS-9"})
+    );
+
+    let requests = mcp.fake.requests();
+    assert_eq!(requests.len(), 6);
+    assert_eq!(requests[2].method, "PUT");
+    for barrier in &requests[3..] {
+        assert_eq!(barrier.json(), bottom_body());
+    }
+    // Two 500 ms pauses sit between the three barrier checks.
+    assert_eq!(mcp.sleeps(), vec![Duration::from_millis(500); 2]);
+}
+
+#[tokio::test]
+async fn move_to_sprint_warns_when_search_never_shows_new_bottom() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw("POST", SPRINT_ISSUE, 204, "");
+    let mut answers: Vec<Answer> = vec![sprint_search_reply(&["SWS-9"])];
+    answers.extend((0..20).map(|_| sprint_search_reply(&["SWS-8"])));
+    mcp.fake.on_sequence("POST", SEARCH_JQL, answers);
+    mcp.fake.on_raw("PUT", RANK, 204, "");
+
+    let out = mcp
+        .call(
+            "jira_move_to_sprint",
+            json!({"sprint_id": 29, "issue_keys": ["SWS-1"]}),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({
+            "moved_to": "sprint",
+            "sprint_id": 29,
+            "issue_keys": ["SWS-1"],
+            "ranked_after": "SWS-9",
+            "warning": SORT_WARNING
+        })
+    );
+
+    let requests = mcp.fake.requests();
+    assert_eq!(requests.len(), 23);
+    assert_eq!(requests[2].method, "PUT");
+    assert_eq!(requests[22].json(), bottom_body());
+    // 20 barrier checks, 19 pauses: no pause after the last check, since nothing waits on it.
+    assert_eq!(mcp.sleeps(), vec![Duration::from_millis(500); 19]);
 }
 
 // ---- jira_search ----

@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::bitbucket::{BitbucketClient, PipelineVariable};
 use crate::confluence::ConfluenceClient;
 use crate::credentials;
-use crate::error::check_range;
+use crate::error::{ClientError, ClientResult, check_range};
 use crate::jira::{self, JiraClient};
 use crate::transport::Http;
 use crate::upload::{self, UploadTickets};
@@ -281,6 +281,29 @@ struct MoveBoardIssuesParams {
     /// Jira Agile board ID
     board_id: u64,
     /// Issue keys to move, e.g. `["PROJ-1","PROJ-2"]`. 1-50 keys per call (Jira's cap).
+    issue_keys: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ListSprintsParams {
+    /// Jira Agile board ID, from `jira_list_boards`
+    board_id: u64,
+    /// Sprint states to include, comma-separated: any of `active`, `future`, `closed` (default `active,future`)
+    #[serde(default)]
+    state: Option<String>,
+    /// Maximum sprints to return (1-50, default 50)
+    #[serde(default)]
+    max_results: Option<u32>,
+    /// Pagination offset (default 0)
+    #[serde(default)]
+    start_at: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MoveToSprintParams {
+    /// Sprint ID, from `jira_list_sprints`
+    sprint_id: u64,
+    /// Issue keys to add, e.g. `["PROJ-1","PROJ-2"]`. 1-50 keys per call (Jira's cap). They end up at the bottom of the sprint in this order.
     issue_keys: Vec<String>,
 }
 
@@ -1022,7 +1045,7 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_list_boards",
-        description = "List Jira Agile boards (GET /rest/agile/1.0/board), optionally filtered to one project. Use the returned board `id` with jira_board_issues, jira_move_to_board and jira_move_to_backlog."
+        description = "List Jira Agile boards (GET /rest/agile/1.0/board), optionally filtered to one project. Use the returned board `id` with jira_board_issues, jira_move_to_board, jira_move_to_backlog and jira_list_sprints."
     )]
     async fn jira_list_boards(
         &self,
@@ -1200,6 +1223,131 @@ impl AtlassianMcp {
             "board_id": p.board_id,
             "issue_keys": issue_keys,
         });
+        serde_json::to_string_pretty(&out)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))
+    }
+
+    #[tool(
+        name = "jira_list_sprints",
+        description = "List a Jira Agile board's sprints (GET /rest/agile/1.0/board/{id}/sprint), active and future by default. Use the returned sprint `id` with jira_move_to_sprint. Only active and future sprints accept issues. A board without sprints (Kanban or sprints turned off) returns Jira's 400 \"The board does not support sprints\". Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+    )]
+    async fn jira_list_sprints(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ListSprintsParams>,
+    ) -> Result<String, ErrorData> {
+        let states = sprint_states(p.state.as_deref()).map_err(ErrorData::from)?;
+        check_range("max_results", u64::from(p.max_results.unwrap_or(50)), 1, 50)
+            .map_err(ErrorData::from)?;
+        let creds = Self::resolve(&parts)?;
+        let jira = JiraClient::new(self.http.clone(), &creds);
+        let raw = jira
+            .list_sprints(
+                p.board_id,
+                &states,
+                p.max_results.unwrap_or(50),
+                p.start_at.unwrap_or(0),
+            )
+            .await
+            .map_err(ErrorData::from)?;
+
+        let sprints: Vec<Value> = raw
+            .get("values")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|s| {
+                        serde_json::json!({
+                            "id": s.get("id"),
+                            "name": s.get("name"),
+                            "state": s.get("state"),
+                            "start_date": s.get("startDate"),
+                            "end_date": s.get("endDate"),
+                            "goal": s.get("goal"),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let out = serde_json::json!({
+            "board_id": p.board_id,
+            "sprints": sprints,
+            "is_last": raw.get("isLast"),
+            "start_at": raw.get("startAt"),
+        });
+        serde_json::to_string_pretty(&out)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))
+    }
+
+    #[tool(
+        name = "jira_move_to_sprint",
+        description = "Add issues to a sprint (POST /rest/agile/1.0/sprint/{id}/issue) and rank them at the bottom of that sprint in the order given (PUT /rest/agile/1.0/issue/rank), so a To Do issue lands at the bottom of the sprint's To Do column. Takes a sprint `id` from jira_list_sprints; an issue already in another active or future sprint moves to this one. Does NOT change issue status. For a new issue, create it with jira_create_issue first. Up to 50 issue keys per call (Jira's cap). Returns `ranked_after`, the issue they now follow (null when the sprint held nothing else). The call waits a few seconds until Jira's search shows the new order, so back-to-back calls stack in call order; a `warning` in the output means that did not happen and a second call with the same keys fixes the order. If the error says the issues were added but not ranked, the add stuck and calling again with the same keys is safe. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+    )]
+    async fn jira_move_to_sprint(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<MoveToSprintParams>,
+    ) -> Result<String, ErrorData> {
+        let mut issue_keys = validate_issue_keys(&p.issue_keys)?;
+        let mut seen = std::collections::HashSet::new();
+        issue_keys.retain(|key| seen.insert(key.to_ascii_lowercase()));
+        let creds = Self::resolve(&parts)?;
+        let jira = JiraClient::new(self.http.clone(), &creds);
+        jira.move_issues_to_sprint(p.sprint_id, &issue_keys)
+            .await
+            .map_err(ErrorData::from)?;
+
+        let not_ranked = |e: ClientError| {
+            ErrorData::from(e.context(&format!(
+                "issues were added to sprint {} but not ranked to the bottom: ",
+                p.sprint_id
+            )))
+        };
+        let rank_plan = match jira
+            .last_ranked_sprint_issue(p.sprint_id, &issue_keys)
+            .await
+            .map_err(&not_ranked)?
+        {
+            Some(last) => Some((issue_keys.as_slice(), last)),
+            None if issue_keys.len() > 1 => Some((&issue_keys[1..], issue_keys[0].clone())),
+            None => None,
+        };
+        let ranked_after = match rank_plan {
+            Some((keys, after)) => {
+                jira.rank_issues_after(keys, &after)
+                    .await
+                    .map_err(&not_ranked)?;
+                Some(after)
+            }
+            None => None,
+        };
+
+        // The barrier waits for the new bottom, which is the last key given.
+        let settled = match issue_keys.last() {
+            Some(bottom) => jira
+                .wait_until_sprint_ends_with(p.sprint_id, bottom)
+                .await
+                .map_err(|e| {
+                    ErrorData::from(e.context(&format!(
+                        "issues were added to sprint {} and ranked, but confirming the new order failed: ",
+                        p.sprint_id
+                    )))
+                })?,
+            None => true,
+        };
+
+        let mut out = serde_json::json!({
+            "moved_to": "sprint",
+            "sprint_id": p.sprint_id,
+            "issue_keys": issue_keys,
+            "ranked_after": ranked_after,
+        });
+        if !settled {
+            out["warning"] = serde_json::json!(
+                "Jira's search index had not shown the new order after 20 checks; ranking used what it could see. If another issue was added to this sprint moments ago, call again with the same keys to re-rank."
+            );
+        }
         serde_json::to_string_pretty(&out)
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))
     }
@@ -2517,6 +2665,25 @@ fn on_board_key_set(
         .collect()
 }
 
+/// Validates jira_list_sprints' `state`: comma-separated exact words, trimmed; None means `active,future`.
+fn sprint_states(input: Option<&str>) -> ClientResult<String> {
+    let Some(raw) = input else {
+        return Ok("active,future".to_string());
+    };
+    let mut words = Vec::new();
+    for part in raw.split(',') {
+        match part.trim() {
+            word @ ("active" | "future" | "closed") => words.push(word),
+            _ => {
+                return Err(ClientError::invalid(format!(
+                    "state must be a comma-separated list of active, future, closed; got \"{raw}\""
+                )));
+            }
+        }
+    }
+    Ok(words.join(","))
+}
+
 /// Checks the batch size and returns the keys trimmed; a blank key is rejected.
 fn validate_issue_keys(keys: &[String]) -> Result<Vec<String>, ErrorData> {
     if keys.is_empty() {
@@ -2685,6 +2852,37 @@ mod tests {
                 .unwrap()
                 .starts_with("Atlassian Cloud MCP")
         );
+    }
+
+    #[test]
+    fn sprint_states_defaults_and_joins_trimmed_words() {
+        assert_eq!(sprint_states(None).unwrap(), "active,future");
+        assert_eq!(
+            sprint_states(Some(" active , future ")).unwrap(),
+            "active,future"
+        );
+        assert_eq!(sprint_states(Some("closed")).unwrap(), "closed");
+    }
+
+    #[test]
+    fn sprint_states_rejects_empty_unknown_and_wrong_case_parts() {
+        for bad in [
+            "",
+            " ",
+            "open",
+            "active,,future",
+            "active,",
+            "Active",
+            "active future",
+        ] {
+            assert_eq!(
+                sprint_states(Some(bad)),
+                Err(ClientError::invalid(format!(
+                    "state must be a comma-separated list of active, future, closed; got \"{bad}\""
+                ))),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

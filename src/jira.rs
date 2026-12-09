@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use axum::body::Bytes;
 use reqwest::multipart;
 use serde_json::{Value, json};
@@ -7,6 +9,9 @@ use crate::error::{ClientError, ClientResult, check_range};
 use crate::transport::{self, Http};
 
 const COMMENT_PAGE_SIZE: u32 = 100;
+/// The search index lags the sprint add by a few seconds, so the rank step waits on it.
+const SPRINT_VISIBILITY_ATTEMPTS: u32 = 20;
+const SPRINT_VISIBILITY_PAUSE: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub struct JiraClient {
@@ -442,6 +447,121 @@ impl JiraClient {
         let url = format!("{}/backlog/{}/issue", self.agile_root, board_id);
         let payload = json!({ "issues": issue_keys });
         self.post_json_no_content(&url, &payload).await
+    }
+
+    /// List a board's sprints. GET /rest/agile/1.0/board/{id}/sprint. `states` is validated by the caller.
+    pub async fn list_sprints(
+        &self,
+        board_id: u64,
+        states: &str,
+        max_results: u32,
+        start_at: u32,
+    ) -> ClientResult<Value> {
+        check_range("max_results", u64::from(max_results), 1, 50)?;
+        let url = format!(
+            "{}/board/{}/sprint?state={}&maxResults={}&startAt={}",
+            self.agile_root, board_id, states, max_results, start_at
+        );
+        self.get_json(&url).await
+    }
+
+    /// Add issues to a sprint. POST /rest/agile/1.0/sprint/{id}/issue. 204 on success.
+    pub async fn move_issues_to_sprint(
+        &self,
+        sprint_id: u64,
+        issue_keys: &[String],
+    ) -> ClientResult<Value> {
+        let url = format!("{}/sprint/{}/issue", self.agile_root, sprint_id);
+        let payload = json!({ "issues": issue_keys });
+        self.post_json_no_content(&url, &payload).await
+    }
+
+    /// Key of the last-ranked issue in the sprint that is not one of `exclude`, or None.
+    /// Uses POST /rest/api/3/search/jql (the agile sprint-issue GET is being removed).
+    pub async fn last_ranked_sprint_issue(
+        &self,
+        sprint_id: u64,
+        exclude: &[String],
+    ) -> ClientResult<Option<String>> {
+        let url = format!("{}/search/jql", self.api_root);
+        let body = json!({
+            "jql": last_issue_jql(sprint_id, exclude),
+            "maxResults": 1,
+            "fields": ["key"]
+        });
+        let raw: Value = self.post_json(&url, &body).await?;
+        let issues = raw
+            .get("issues")
+            .and_then(Value::as_array)
+            .ok_or_else(|| ClientError::upstream("Jira sprint issue response missing issues"))?;
+        let Some(first) = issues.first() else {
+            return Ok(None);
+        };
+        let key = first
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ClientError::upstream("Jira sprint issue response missing key"))?;
+        Ok(Some(key.to_string()))
+    }
+
+    /// Polls the search index until the sprint's bottom issue is `key` (ASCII case ignored, or the
+    /// issue id). Up to 20 polls, 500 ms apart; Ok(false) when it never shows.
+    pub async fn wait_until_sprint_ends_with(
+        &self,
+        sprint_id: u64,
+        key: &str,
+    ) -> ClientResult<bool> {
+        let url = format!("{}/search/jql", self.api_root);
+        let body = json!({
+            "jql": sprint_bottom_jql(sprint_id),
+            "maxResults": 1,
+            "fields": ["key"]
+        });
+        for attempt in 1..=SPRINT_VISIBILITY_ATTEMPTS {
+            let raw: Value = self.post_json(&url, &body).await?;
+            let issues = raw.get("issues").and_then(Value::as_array).ok_or_else(|| {
+                ClientError::upstream("Jira sprint issue response missing issues")
+            })?;
+            if issues.first().is_some_and(|top| issue_matches(top, key)) {
+                return Ok(true);
+            }
+            if attempt < SPRINT_VISIBILITY_ATTEMPTS {
+                self.http.pause(SPRINT_VISIBILITY_PAUSE).await;
+            }
+        }
+        Ok(false)
+    }
+
+    /// Rank issues right after `after`, in the order given. PUT /rest/agile/1.0/issue/rank.
+    /// A 207 reply lists per-issue entries; any entry outside 2xx fails the call.
+    pub async fn rank_issues_after(&self, issue_keys: &[String], after: &str) -> ClientResult<()> {
+        let url = format!("{}/issue/rank", self.agile_root);
+        let payload = json!({ "issues": issue_keys, "rankAfterIssue": after });
+        let req = self
+            .http
+            .put(&url)
+            .basic_auth(&self.email, Some(&self.token))
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .json(&payload);
+        let bytes = self.send(req).await?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let reply: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| ClientError::upstream(format!("Invalid JSON from Jira: {e}")))?;
+        let failed: Vec<String> = reply
+            .get("entries")
+            .and_then(Value::as_array)
+            .map(|entries| entries.iter().filter_map(failed_rank_entry).collect())
+            .unwrap_or_default();
+        if failed.is_empty() {
+            return Ok(());
+        }
+        Err(ClientError::upstream(format!(
+            "Jira could not rank {}",
+            failed.join(", ")
+        )))
     }
 
     /// Search for Jira users by name or email. Returns accountId (needed for ADF mentions), displayName, emailAddress, and active status.
@@ -1156,6 +1276,59 @@ fn encode_path_segment(key: &str) -> String {
     out
 }
 
+/// JQL for the last-ranked issue of a sprint, leaving out `exclude`; keys are quoted and escaped.
+pub(crate) fn last_issue_jql(sprint_id: u64, exclude: &[String]) -> String {
+    format!(
+        "sprint = {sprint_id} AND key not in ({}) ORDER BY Rank DESC",
+        quoted_keys(exclude)
+    )
+}
+
+/// JQL listing the sprint's issues with the bottom-ranked one first.
+fn sprint_bottom_jql(sprint_id: u64) -> String {
+    format!("sprint = {sprint_id} ORDER BY Rank DESC")
+}
+
+/// True when the issue's key equals `key` ignoring ASCII case, or its id equals `key`.
+fn issue_matches(issue: &Value, key: &str) -> bool {
+    let by_key = issue
+        .get("key")
+        .and_then(Value::as_str)
+        .is_some_and(|k| k.eq_ignore_ascii_case(key));
+    let by_id = match issue.get("id") {
+        Some(Value::String(id)) => id == key,
+        Some(Value::Number(id)) => id.to_string() == key,
+        _ => false,
+    };
+    by_key || by_id
+}
+
+/// Keys as a JQL list: each double-quoted, with `\` and `"` escaped.
+fn quoted_keys(keys: &[String]) -> String {
+    keys.iter()
+        .map(|key| format!("\"{}\"", key.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// One 207 entry as "KEY: errors" when its status is not 2xx; None when it was ranked.
+fn failed_rank_entry(entry: &Value) -> Option<String> {
+    let status = entry.get("status").and_then(Value::as_u64);
+    if status.is_some_and(|s| (200..300).contains(&s)) {
+        return None;
+    }
+    let key = entry
+        .get("issueKey")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown issue");
+    let errors: Vec<&str> = entry
+        .get("errors")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    Some(format!("{key}: {}", errors.join("; ")))
+}
+
 /// Parse a user-supplied JSON string as a Jira/Confluence **Atlassian Document Format** root document.
 /// Expects `{"type":"doc","version":1,"content":[...]}` (same shape Jira REST API v3 uses for description and comments).
 pub fn parse_adf_document_json(text: &str) -> ClientResult<Value> {
@@ -1293,6 +1466,43 @@ mod tests {
     fn encode_path_segment_percent_encodes_other_bytes() {
         assert_eq!(encode_path_segment("a/b"), "a%2Fb");
         assert_eq!(encode_path_segment("x y"), "x%20y");
+    }
+
+    #[test]
+    fn sprint_bottom_jql_orders_by_rank_desc() {
+        assert_eq!(sprint_bottom_jql(29), "sprint = 29 ORDER BY Rank DESC");
+    }
+
+    #[test]
+    fn issue_matches_by_key_ignoring_ascii_case_or_by_id() {
+        let issue = json!({"id": "10005", "key": "SWS-5"});
+        assert!(issue_matches(&issue, "SWS-5"));
+        assert!(issue_matches(&issue, "sws-5"));
+        assert!(issue_matches(&issue, "10005"));
+        assert!(!issue_matches(&issue, "SWS-6"));
+        assert!(!issue_matches(&issue, "10006"));
+        assert!(!issue_matches(&json!({"key": "SWS-5"}), "5"));
+        assert!(issue_matches(&json!({"id": 10005}), "10005"));
+    }
+
+    #[test]
+    fn last_issue_jql_quotes_each_key() {
+        assert_eq!(
+            last_issue_jql(29, &["SWS-1".to_string(), "SWS-2".to_string()]),
+            r#"sprint = 29 AND key not in ("SWS-1", "SWS-2") ORDER BY Rank DESC"#
+        );
+    }
+
+    #[test]
+    fn last_issue_jql_escapes_quotes_and_backslashes() {
+        assert_eq!(
+            last_issue_jql(7, &[r#"A"B"#.to_string()]),
+            r#"sprint = 7 AND key not in ("A\"B") ORDER BY Rank DESC"#
+        );
+        assert_eq!(
+            last_issue_jql(7, &[r"A\B".to_string()]),
+            r#"sprint = 7 AND key not in ("A\\B") ORDER BY Rank DESC"#
+        );
     }
 
     #[test]

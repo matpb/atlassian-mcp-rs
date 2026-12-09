@@ -189,6 +189,11 @@ impl Http {
         self.client.delete(url)
     }
 
+    /// Waits through the pacer, so tests record the pause instead of sleeping.
+    pub async fn pause(&self, wait: Duration) {
+        self.pacer.sleep(wait).await;
+    }
+
     /// Sends `req` and reads the whole response, resending per the policy. A body that cannot be cloned is sent once.
     pub async fn send(&self, upstream: Upstream, req: RequestBuilder) -> ClientResult<Reply> {
         let (_, built) = req.build_split();

@@ -2320,7 +2320,7 @@
     "name": "jira_list_attachments"
   },
   {
-    "description": "List Jira Agile boards (GET /rest/agile/1.0/board), optionally filtered to one project. Use the returned board `id` with jira_board_issues, jira_move_to_board and jira_move_to_backlog.",
+    "description": "List Jira Agile boards (GET /rest/agile/1.0/board), optionally filtered to one project. Use the returned board `id` with jira_board_issues, jira_move_to_board, jira_move_to_backlog and jira_list_sprints.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -2356,6 +2356,53 @@
       "type": "object"
     },
     "name": "jira_list_boards"
+  },
+  {
+    "description": "List a Jira Agile board's sprints (GET /rest/agile/1.0/board/{id}/sprint), active and future by default. Use the returned sprint `id` with jira_move_to_sprint. Only active and future sprints accept issues. A board without sprints (Kanban or sprints turned off) returns Jira's 400 \"The board does not support sprints\". Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "board_id": {
+          "description": "Jira Agile board ID, from `jira_list_boards`",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_results": {
+          "default": null,
+          "description": "Maximum sprints to return (1-50, default 50)",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "start_at": {
+          "default": null,
+          "description": "Pagination offset (default 0)",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "state": {
+          "default": null,
+          "description": "Sprint states to include, comma-separated: any of `active`, `future`, `closed` (default `active,future`)",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "board_id"
+      ],
+      "type": "object"
+    },
+    "name": "jira_list_sprints"
   },
   {
     "description": "Move issues from a board onto its backlog (POST /rest/agile/1.0/backlog/{id}/issue, the board-scoped form -- the boardless /backlog/issue endpoint is scrum-only). Does NOT change issue status -- only backlog/board membership. Up to 50 issue keys per call (Jira's cap).",
@@ -2410,6 +2457,33 @@
       "type": "object"
     },
     "name": "jira_move_to_board"
+  },
+  {
+    "description": "Add issues to a sprint (POST /rest/agile/1.0/sprint/{id}/issue) and rank them at the bottom of that sprint in the order given (PUT /rest/agile/1.0/issue/rank), so a To Do issue lands at the bottom of the sprint's To Do column. Takes a sprint `id` from jira_list_sprints; an issue already in another active or future sprint moves to this one. Does NOT change issue status. For a new issue, create it with jira_create_issue first. Up to 50 issue keys per call (Jira's cap). Returns `ranked_after`, the issue they now follow (null when the sprint held nothing else). The call waits a few seconds until Jira's search shows the new order, so back-to-back calls stack in call order; a `warning` in the output means that did not happen and a second call with the same keys fixes the order. If the error says the issues were added but not ranked, the add stuck and calling again with the same keys is safe. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "issue_keys": {
+          "description": "Issue keys to add, e.g. `[\"PROJ-1\",\"PROJ-2\"]`. 1-50 keys per call (Jira's cap). They end up at the bottom of the sprint in this order.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sprint_id": {
+          "description": "Sprint ID, from `jira_list_sprints`",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "sprint_id",
+        "issue_keys"
+      ],
+      "type": "object"
+    },
+    "name": "jira_move_to_sprint"
   },
   {
     "description": "Search Jira issues using JQL via POST /rest/api/3/search/jql. Returns trimmed issues plus isLast and nextPageToken for cursor pagination (offset start_at is applied by fetching pages until enough issues are skipped). Optional `fields` (list of Jira field names) returns Jira's untouched issues (key + fields map); optional `next_page_token` continues from a previous response. Either one switches to single-page cursor mode (no start_at).",
