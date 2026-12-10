@@ -164,9 +164,17 @@ To **read** rich content without losing structure, call **`jira_get_issue`** wit
 |------|-------------|
 | `jira_get_issue` | Compact issue: `key`, `summary`, plain-text `description`, `status`, `attachments`, all comments. Optional **`include_adf`** adds `description_adf` and per-comment **`body_adf`** (raw ADF) for lossless editing. |
 | `jira_add_comment` | Add a comment. **`content_format`**: `plain` (default) or **`adf`** (JSON string of full ADF document). |
+| `jira_update_comment` | Replace a comment's body via `PUT /rest/api/3/issue/{key}/comment/{id}`: **`issue_key`**, **`comment_id`** (from `jira_get_issue`), **`comment`**, same **`content_format`** as `jira_add_comment`. **`notify`** (default `true`); `false` sends `notifyUsers=false`. Returns the updated comment. |
+| `jira_delete_comment` | **Permanently** delete a comment via `DELETE /rest/api/3/issue/{key}/comment/{id}`: **`issue_key`**, **`comment_id`**. No undo. Jira's API has no notification option for this call, so the tool has none: an extra argument such as `notify` is refused (an `isError` result, `failed to deserialize parameters: unknown field ...`) and nothing is deleted. |
 | `jira_update_description` | Replace description; same **`content_format`** as `jira_add_comment`. |
 | `jira_update_summary` | Replace an issue's summary (title) via `PUT /rest/api/3/issue/{key}`. Plain text, trimmed. |
-| `jira_create_issue` | Create an issue: **`project_key`**, **`issue_type`** (name, e.g. `Task`), **`summary`**, optional **`description`** with **`description_content_format`** `plain` or `adf`. |
+| `jira_create_issue` | Create an issue: **`project_key`**, **`issue_type`** (name, e.g. `Task`), **`summary`**, optional **`description`** with **`description_content_format`** `plain` or `adf`. Optional setup in the same request: **`labels`**, **`fix_versions`** (names, or ids with `fix_versions_as_ids`), **`parent`** (epic or parent issue key), **`priority`** (name). An invalid value fails the whole create with Jira's 400. For a sprint, follow with `jira_move_to_sprint`. |
+| `jira_update_fields` | Change labels, fix versions, parent and priority on an existing issue in one `PUT /rest/api/3/issue/{key}`. Labels and fix versions are **added or removed one by one** through Jira's `update` operations (**`add_labels`**, **`remove_labels`**, **`add_fix_versions`**, **`remove_fix_versions`**), never replaced, so values you do not name stay on the issue. Fix versions by name, or by id with `fix_versions_as_ids`. **`parent`** (issue key) and **`priority`** (name) replace the current value. Returns `applied`, the changes that were sent. Jira applies the request as a whole: on a 400 nothing was changed. |
+| `jira_list_project_versions` | List a project's versions (releases) via `GET /rest/api/3/project/{key}/versions`: `id`, `name`, `description`, `released`, `archived`, `startDate`, `releaseDate`, `overdue`. **`unreleased_only`** keeps versions that are neither released nor archived. The names (or ids) feed `fix_versions` in `jira_create_issue` and `jira_update_fields`. |
+| `jira_list_link_types` | List the site's issue link types (`GET /rest/api/3/issueLinkType`): `id`, `name` and the two relation phrases, `outward` (e.g. `blocks`) and `inward` (e.g. `is blocked by`). Either phrase is a valid `relation` for `jira_link_issues`. |
+| `jira_link_issues` | Link two issues (`POST /rest/api/3/issueLink`). The arguments read as a sentence: **`issue_key`** **`relation`** **`other_issue_key`**, e.g. `PROJ-1` `blocks` `PROJ-2`, or `PROJ-1` `is blocked by` `PROJ-2`. **`relation`** is one of the site's own phrases, resolved against its link types on every call, and the tool derives Jira's inward and outward sides from it; there is no direction argument. An unknown phrase fails with the accepted phrases and creates nothing. Optional **`link_type`** (type name) when one phrase belongs to two types. Returns **`statement`**, e.g. `PROJ-1 blocks PROJ-2`. Linking twice is harmless: Jira keeps one link. |
+| `jira_list_issue_links` | List an issue's links (`GET /rest/api/3/issue/{key}?fields=issuelinks`): `link_id`, `link_type`, `relation` as seen from this issue, `other_issue` (`key`, `summary`, `status`) and a `statement` such as `PROJ-1 is blocked by PROJ-3`. The `link_id` feeds `jira_delete_issue_link`. |
+| `jira_delete_issue_link` | Delete one link by **`link_id`** (`DELETE /rest/api/3/issueLink/{linkId}`). The link disappears from both issues; the issues are not changed. |
 | `jira_set_assignee` | Assign an issue via `PUT /rest/api/3/issue/{key}/assignee`. Pass **`account_id`** from `jira_search_users`; `"-1"` uses the project default; omit or pass `null` to unassign. |
 | `jira_get_transitions` | List available workflow transitions for an issue; returns each transition's `id`, `name`, and target status. Feed the id into `jira_transition_issue`. |
 | `jira_transition_issue` | Move an issue to a new status using a **`transition_id`** from `jira_get_transitions` (e.g. To Do → In Progress → Done). |
@@ -235,12 +243,12 @@ Most tools accept optional `workspace` (overrides `X-Bitbucket-Workspace`) and, 
 
 ## Errors and paging
 
-A failed tool call comes back as a JSON-RPC error, not as a result with `isError`. The code says whose fault it is:
+A failed tool call comes back as a JSON-RPC error, not as a result with `isError`, with one exception: arguments that do not fit the tool's schema (a wrong type, a missing required argument, or an unknown argument on a tool that refuses extras) are answered before any Atlassian request with an `isError` result whose text starts `failed to deserialize parameters:`. The code says whose fault it is:
 
 | Code | Meaning |
 |------|---------|
 | `-32600` | Missing credential headers (`data.reason` names which) |
-| `-32602` | Invalid arguments, rejected before any Atlassian request: blank required values, bad formats, or a limit outside its documented range (`max_results must be between 1 and 100, got 150`). Limits are never silently clamped. |
+| `-32602` | Invalid arguments, rejected before any Atlassian request: blank required values, bad formats, a `.` or `..` where a key or id belongs, or a limit outside its documented range (`max_results must be between 1 and 100, got 150`). Limits are never silently clamped. One exception: `jira_link_issues` reads the site's link types first, then rejects an unknown or ambiguous `relation` with this code before creating anything. |
 | `-32603` | Atlassian refused the request, could not be reached, or sent something unreadable. A final `429` also carries `data.reason` `rate_limited` and `data.retry_after_seconds`. |
 
 When an upstream API refused the request, the message carries its HTTP status first, so scripts can match it:

@@ -11,7 +11,7 @@ This codebase is yours: what it's for and how it's built are your call, and you'
 
 ## Commands
 - Build: `cargo build --release`
-- Test, full suite (about 390 tests, under a second): `cargo test`
+- Test, full suite (about 500 tests, under a second): `cargo test`
 - Coverage: `cargo llvm-cov --summary-only --ignore-filename-regex contract_tests`
 - Test, one name filter: `cargo test summary_payload`
 - Lint: `cargo clippy --all-targets -- -D warnings`

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -12,6 +13,37 @@ const COMMENT_PAGE_SIZE: u32 = 100;
 /// The search index lags the sprint add by a few seconds, so the rank step waits on it.
 const SPRINT_VISIBILITY_ATTEMPTS: u32 = 20;
 const SPRINT_VISIBILITY_PAUSE: Duration = Duration::from_millis(500);
+
+/// Optional fields for `create_issue`; a blank parent or priority counts as not given.
+#[derive(Debug, Default, Clone)]
+pub struct IssueExtras {
+    pub labels: Vec<String>,
+    pub fix_versions: Vec<String>,
+    pub fix_versions_as_ids: bool,
+    pub parent: Option<String>,
+    pub priority: Option<String>,
+}
+
+/// Changes for `update_fields`; empty lists and a blank parent or priority count as not given.
+#[derive(Debug, Default, Clone)]
+pub struct FieldChanges {
+    pub add_labels: Vec<String>,
+    pub remove_labels: Vec<String>,
+    pub add_fix_versions: Vec<String>,
+    pub remove_fix_versions: Vec<String>,
+    pub fix_versions_as_ids: bool,
+    pub parent: Option<String>,
+    pub priority: Option<String>,
+}
+
+/// The link type and the two sides of a planned link, in Jira's own inward/outward terms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinkPlan {
+    type_name: String,
+    relation: String,
+    inward_issue: String,
+    outward_issue: String,
+}
 
 #[derive(Clone)]
 pub struct JiraClient {
@@ -162,6 +194,58 @@ impl JiraClient {
         self.post_json(&url, &payload).await
     }
 
+    /// Replace a comment's body (`PUT /rest/api/3/issue/{key}/comment/{id}`); `notify` false sends `notifyUsers=false`.
+    pub async fn update_comment(
+        &self,
+        issue_key: &str,
+        comment_id: &str,
+        body: Value,
+        notify: bool,
+    ) -> ClientResult<Value> {
+        let key = path_key("issue_key", issue_key)?;
+        let id = numeric_id("comment_id", comment_id)?;
+
+        let mut url = format!(
+            "{}/issue/{}/comment/{}",
+            self.api_root,
+            encode_path_segment(key),
+            encode_path_segment(id)
+        );
+        if !notify {
+            url.push_str("?notifyUsers=false");
+        }
+        let reply = self.put_json(&url, &json!({ "body": body })).await?;
+
+        // put_json answers {"ok": true} to an empty body; that is not a comment.
+        if reply == json!({ "ok": true }) {
+            return Ok(reply);
+        }
+        if let Some(obj) = reply.as_object() {
+            return Ok(slim_comment(obj, false));
+        }
+        Ok(reply)
+    }
+
+    /// Delete a comment (`DELETE /rest/api/3/issue/{key}/comment/{id}`); Jira offers no notify option here.
+    pub async fn delete_comment(&self, issue_key: &str, comment_id: &str) -> ClientResult<Value> {
+        let key = path_key("issue_key", issue_key)?;
+        let id = numeric_id("comment_id", comment_id)?;
+
+        let url = format!(
+            "{}/issue/{}/comment/{}",
+            self.api_root,
+            encode_path_segment(key),
+            encode_path_segment(id)
+        );
+        let req = self
+            .http
+            .delete(&url)
+            .basic_auth(&self.email, Some(&self.token));
+        self.send(req).await?;
+
+        Ok(json!({ "ok": true }))
+    }
+
     pub async fn update_description_with_adf(
         &self,
         issue_key: &str,
@@ -195,6 +279,152 @@ impl JiraClient {
         self.put_json(&url, &payload).await
     }
 
+    /// Add or remove labels and fix versions, and set parent or priority (`PUT /rest/api/3/issue/{key}`).
+    pub async fn update_fields(
+        &self,
+        issue_key: &str,
+        changes: &FieldChanges,
+    ) -> ClientResult<Value> {
+        let key = path_key("issue_key", issue_key)?;
+        let (payload, applied) = update_fields_payload(changes)?;
+
+        let url = format!("{}/issue/{}", self.api_root, encode_path_segment(key));
+        self.put_json(&url, &payload).await?;
+
+        Ok(json!({ "ok": true, "issue_key": key, "applied": applied }))
+    }
+
+    /// List a project's versions (`GET /rest/api/3/project/{key}/versions`), slimmed for an agent.
+    pub async fn list_project_versions(
+        &self,
+        project_key: &str,
+        unreleased_only: bool,
+    ) -> ClientResult<Value> {
+        let key = path_key("project_key", project_key)?;
+
+        let url = format!(
+            "{}/project/{}/versions",
+            self.api_root,
+            encode_path_segment(key)
+        );
+        let raw: Value = self.get_json(&url).await?;
+        let list = raw.as_array().ok_or_else(|| {
+            ClientError::upstream("Jira project versions response was not a list")
+        })?;
+
+        let is_open = |v: &&Value| {
+            v.get("released").and_then(Value::as_bool) != Some(true)
+                && v.get("archived").and_then(Value::as_bool) != Some(true)
+        };
+        let versions: Vec<Value> = list
+            .iter()
+            .filter(|v| !unreleased_only || is_open(v))
+            .map(slim_version)
+            .collect();
+
+        Ok(json!({
+            "project_key": key,
+            "total": versions.len(),
+            "versions": versions,
+        }))
+    }
+
+    /// List the site's issue link types (`GET /rest/api/3/issueLinkType`), slimmed.
+    pub async fn list_link_types(&self) -> ClientResult<Value> {
+        let url = format!("{}/issueLinkType", self.api_root);
+        let raw: Value = self.get_json(&url).await?;
+        let types: Vec<Value> = link_types_from(&raw)?.iter().map(slim_link_type).collect();
+
+        Ok(json!({ "link_types": types }))
+    }
+
+    /// Link two issues (`POST /rest/api/3/issueLink`). The relation phrase decides which side is inward.
+    pub async fn link_issues(
+        &self,
+        issue_key: &str,
+        relation: &str,
+        other_issue_key: &str,
+        link_type: Option<&str>,
+    ) -> ClientResult<Value> {
+        let key = issue_key.trim();
+        if key.is_empty() {
+            return Err(ClientError::invalid("issue_key must not be empty"));
+        }
+        let relation = relation.trim();
+        if relation.is_empty() {
+            return Err(ClientError::invalid("relation must not be empty"));
+        }
+        let other = other_issue_key.trim();
+        if other.is_empty() {
+            return Err(ClientError::invalid("other_issue_key must not be empty"));
+        }
+        if key.eq_ignore_ascii_case(other) {
+            return Err(ClientError::invalid(format!(
+                "issue_key and other_issue_key are the same issue ({key}); a link needs two issues"
+            )));
+        }
+        let link_type = link_type.map(str::trim).filter(|s| !s.is_empty());
+
+        let types_url = format!("{}/issueLinkType", self.api_root);
+        let raw: Value = self.get_json(&types_url).await?;
+        let types = link_types_from(&raw)?;
+        let plan = plan_link(&types, key, relation, other, link_type)?;
+
+        let url = format!("{}/issueLink", self.api_root);
+        self.post_json_no_content(&url, &link_payload(&plan))
+            .await?;
+
+        Ok(json!({
+            "ok": true,
+            "link_type": plan.type_name,
+            "statement": format!("{key} {} {other}", plan.relation),
+        }))
+    }
+
+    /// List an issue's links, each read from this issue's side (`GET /rest/api/3/issue/{key}?fields=issuelinks`).
+    pub async fn list_issue_links(&self, issue_key: &str) -> ClientResult<Value> {
+        let key = path_key("issue_key", issue_key)?;
+
+        let url = format!(
+            "{}/issue/{}?fields=issuelinks",
+            self.api_root,
+            encode_path_segment(key)
+        );
+        let raw: Value = self.get_json(&url).await?;
+        let key_out = raw.get("key").and_then(Value::as_str).unwrap_or(key);
+        let links: Vec<Value> = raw
+            .get("fields")
+            .and_then(|f| f.get("issuelinks"))
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| slim_issue_link(key_out, entry))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(json!({
+            "issue_key": key_out,
+            "total": links.len(),
+            "links": links,
+        }))
+    }
+
+    /// Delete one issue link (`DELETE /rest/api/3/issueLink/{id}`).
+    pub async fn delete_issue_link(&self, link_id: &str) -> ClientResult<Value> {
+        let id = numeric_id("link_id", link_id)?;
+
+        let url = format!("{}/issueLink/{}", self.api_root, encode_path_segment(id));
+        let req = self
+            .http
+            .delete(&url)
+            .basic_auth(&self.email, Some(&self.token));
+        self.send(req).await?;
+
+        Ok(json!({ "ok": true }))
+    }
+
     /// Create a Jira issue (`POST /rest/api/3/issue`). Description is omitted when `None`.
     pub async fn create_issue(
         &self,
@@ -202,6 +432,7 @@ impl JiraClient {
         issue_type_name: &str,
         summary: &str,
         description: Option<Value>,
+        extras: &IssueExtras,
     ) -> ClientResult<Value> {
         let project_key = project_key.trim();
         if project_key.is_empty() {
@@ -224,6 +455,7 @@ impl JiraClient {
         if let Some(desc) = description {
             fields.insert("description".into(), desc);
         }
+        add_issue_extras(&mut fields, extras)?;
 
         let payload = json!({ "fields": Value::Object(fields) });
         self.post_json(&url, &payload).await
@@ -1279,6 +1511,34 @@ fn encode_path_segment(key: &str) -> String {
     out
 }
 
+/// Trimmed issue or project key for a URL path; rejects blank and the dot segments `.` and `..`.
+fn path_key<'a>(arg: &str, value: &'a str) -> ClientResult<&'a str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ClientError::invalid(format!("{arg} must not be empty")));
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err(ClientError::invalid(format!(
+            "{arg} must not be \".\" or \"..\""
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// Trimmed numeric id for a URL path; rejects blank and anything but ASCII digits.
+fn numeric_id<'a>(arg: &str, value: &'a str) -> ClientResult<&'a str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ClientError::invalid(format!("{arg} must not be empty")));
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ClientError::invalid(format!(
+            "{arg} must be a numeric id, got {value:?}"
+        )));
+    }
+    Ok(trimmed)
+}
+
 /// JQL for the last-ranked issue of a sprint, leaving out `exclude`; keys are quoted and escaped.
 pub(crate) fn last_issue_jql(sprint_id: u64, exclude: &[String]) -> String {
     format!(
@@ -1392,6 +1652,395 @@ fn summary_payload(summary: &str) -> ClientResult<Value> {
         return Err(ClientError::invalid("summary must not be empty"));
     }
     Ok(json!({ "fields": { "summary": trimmed } }))
+}
+
+/// Trimmed labels without duplicates, in order; blank or multi-word labels are rejected.
+fn clean_labels(arg: &str, labels: &[String]) -> ClientResult<Vec<String>> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut out = Vec::with_capacity(labels.len());
+    for (i, raw) in labels.iter().enumerate() {
+        let label = raw.trim();
+        if label.is_empty() {
+            return Err(ClientError::invalid(format!(
+                "{arg}[{i}] must not be blank"
+            )));
+        }
+        if label.chars().any(char::is_whitespace) {
+            return Err(ClientError::invalid(format!(
+                "{arg}[{i}] must not contain whitespace (Jira labels are single words), got {label:?}"
+            )));
+        }
+        if seen.insert(label) {
+            out.push(label.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Trimmed version names or ids without duplicates, in order; ids must be all digits when `as_ids`.
+fn version_refs(arg: &str, versions: &[String], as_ids: bool) -> ClientResult<Vec<String>> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut out = Vec::with_capacity(versions.len());
+    for (i, raw) in versions.iter().enumerate() {
+        let version = raw.trim();
+        if version.is_empty() {
+            return Err(ClientError::invalid(format!(
+                "{arg}[{i}] must not be blank"
+            )));
+        }
+        if as_ids && !version.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ClientError::invalid(format!(
+                "{arg}[{i}] must be a numeric version id because fix_versions_as_ids is true, got {version:?}"
+            )));
+        }
+        if seen.insert(version) {
+            out.push(version.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// A Jira version reference: `{"id": ...}` when `as_ids`, else `{"name": ...}`.
+fn version_ref(value: &str, as_ids: bool) -> Value {
+    if as_ids {
+        json!({ "id": value })
+    } else {
+        json!({ "name": value })
+    }
+}
+
+/// Trimmed text, or None when the value is missing or blank.
+fn optional_text(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Request payload for `update_fields` and the summary of what it applies.
+fn update_fields_payload(changes: &FieldChanges) -> ClientResult<(Value, Value)> {
+    let add_labels = clean_labels("add_labels", &changes.add_labels)?;
+    let remove_labels = clean_labels("remove_labels", &changes.remove_labels)?;
+    let as_ids = changes.fix_versions_as_ids;
+    let add_versions = version_refs("add_fix_versions", &changes.add_fix_versions, as_ids)?;
+    let remove_versions =
+        version_refs("remove_fix_versions", &changes.remove_fix_versions, as_ids)?;
+    let parent = optional_text(changes.parent.as_deref());
+    let priority = optional_text(changes.priority.as_deref());
+
+    let remove_label_set: HashSet<&str> = remove_labels.iter().map(String::as_str).collect();
+    if let Some(label) = add_labels
+        .iter()
+        .find(|l| remove_label_set.contains(l.as_str()))
+    {
+        return Err(ClientError::invalid(format!(
+            "label {label:?} is in both add_labels and remove_labels"
+        )));
+    }
+    let remove_version_set: HashSet<&str> = remove_versions.iter().map(String::as_str).collect();
+    if let Some(v) = add_versions
+        .iter()
+        .find(|v| remove_version_set.contains(v.as_str()))
+    {
+        return Err(ClientError::invalid(format!(
+            "fix version {v:?} is in both add_fix_versions and remove_fix_versions"
+        )));
+    }
+
+    let nothing_to_change = add_labels.is_empty()
+        && remove_labels.is_empty()
+        && add_versions.is_empty()
+        && remove_versions.is_empty()
+        && parent.is_none()
+        && priority.is_none();
+    if nothing_to_change {
+        return Err(ClientError::invalid(
+            "nothing to change: give at least one of add_labels, remove_labels, add_fix_versions, remove_fix_versions, parent, priority",
+        ));
+    }
+
+    let mut label_ops: Vec<Value> = add_labels.iter().map(|l| json!({ "add": l })).collect();
+    label_ops.extend(remove_labels.iter().map(|l| json!({ "remove": l })));
+    let mut version_ops: Vec<Value> = add_versions
+        .iter()
+        .map(|v| json!({ "add": version_ref(v, as_ids) }))
+        .collect();
+    version_ops.extend(
+        remove_versions
+            .iter()
+            .map(|v| json!({ "remove": version_ref(v, as_ids) })),
+    );
+
+    let mut update = serde_json::Map::new();
+    if !label_ops.is_empty() {
+        update.insert("labels".into(), Value::Array(label_ops));
+    }
+    if !version_ops.is_empty() {
+        update.insert("fixVersions".into(), Value::Array(version_ops));
+    }
+
+    let mut fields = serde_json::Map::new();
+    if let Some(parent) = parent {
+        fields.insert("parent".into(), json!({ "key": parent }));
+    }
+    if let Some(priority) = priority {
+        fields.insert("priority".into(), json!({ "name": priority }));
+    }
+
+    let mut payload = serde_json::Map::new();
+    if !update.is_empty() {
+        payload.insert("update".into(), Value::Object(update));
+    }
+    if !fields.is_empty() {
+        payload.insert("fields".into(), Value::Object(fields));
+    }
+
+    let mut applied = serde_json::Map::new();
+    if !add_labels.is_empty() {
+        applied.insert("labels_added".into(), json!(add_labels));
+    }
+    if !remove_labels.is_empty() {
+        applied.insert("labels_removed".into(), json!(remove_labels));
+    }
+    if !add_versions.is_empty() {
+        applied.insert("fix_versions_added".into(), json!(add_versions));
+    }
+    if !remove_versions.is_empty() {
+        applied.insert("fix_versions_removed".into(), json!(remove_versions));
+    }
+    if let Some(parent) = parent {
+        applied.insert("parent".into(), json!(parent));
+    }
+    if let Some(priority) = priority {
+        applied.insert("priority".into(), json!(priority));
+    }
+
+    Ok((Value::Object(payload), Value::Object(applied)))
+}
+
+/// Adds the optional create fields that were given; `fields` already holds project, type and summary.
+fn add_issue_extras(
+    fields: &mut serde_json::Map<String, Value>,
+    extras: &IssueExtras,
+) -> ClientResult<()> {
+    let labels = clean_labels("labels", &extras.labels)?;
+    let versions = version_refs(
+        "fix_versions",
+        &extras.fix_versions,
+        extras.fix_versions_as_ids,
+    )?;
+    if !labels.is_empty() {
+        fields.insert("labels".into(), json!(labels));
+    }
+    if !versions.is_empty() {
+        let refs: Vec<Value> = versions
+            .iter()
+            .map(|v| version_ref(v, extras.fix_versions_as_ids))
+            .collect();
+        fields.insert("fixVersions".into(), Value::Array(refs));
+    }
+    if let Some(parent) = optional_text(extras.parent.as_deref()) {
+        fields.insert("parent".into(), json!({ "key": parent }));
+    }
+    if let Some(priority) = optional_text(extras.priority.as_deref()) {
+        fields.insert("priority".into(), json!({ "name": priority }));
+    }
+    Ok(())
+}
+
+/// The version fields an agent needs; missing values become null, a non-object becomes null.
+fn slim_version(v: &Value) -> Value {
+    let Some(o) = v.as_object() else {
+        return Value::Null;
+    };
+    let field = |name: &str| o.get(name).cloned().unwrap_or(Value::Null);
+    json!({
+        "id": field("id"),
+        "name": field("name"),
+        "description": field("description"),
+        "released": field("released"),
+        "archived": field("archived"),
+        "startDate": field("startDate"),
+        "releaseDate": field("releaseDate"),
+        "overdue": field("overdue"),
+    })
+}
+
+/// Trimmed and lowercased, with each run of whitespace as one space.
+fn normalize_phrase(s: &str) -> String {
+    s.split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The link type fields an agent needs; a missing field becomes null.
+fn slim_link_type(v: &Value) -> Value {
+    let field = |name: &str| v.get(name).cloned().unwrap_or(Value::Null);
+    json!({
+        "id": field("id"),
+        "name": field("name"),
+        "outward": field("outward"),
+        "inward": field("inward"),
+    })
+}
+
+/// The type list of a link-types reply.
+fn link_types_from(raw: &Value) -> ClientResult<Vec<Value>> {
+    raw.get("issueLinkTypes")
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| ClientError::upstream("Jira link types response had no issueLinkTypes list"))
+}
+
+/// Name, inward and outward phrase of a link type; None when one of them is not a string.
+fn link_type_parts(v: &Value) -> Option<(&str, &str, &str)> {
+    Some((
+        v.get("name")?.as_str()?,
+        v.get("inward")?.as_str()?,
+        v.get("outward")?.as_str()?,
+    ))
+}
+
+/// Every relation phrase of the site, one item per link type, joined with `, `.
+fn available_relations(types: &[Value]) -> String {
+    let parts: Vec<(&str, &str, &str)> = types.iter().filter_map(link_type_parts).collect();
+    relation_phrases(&parts)
+}
+
+/// One item per link type, `"outward" / "inward" (Name)`, joined with `, `.
+fn relation_phrases(parts: &[(&str, &str, &str)]) -> String {
+    parts
+        .iter()
+        .map(|&(name, inward, outward)| {
+            if normalize_phrase(outward) == normalize_phrase(inward) {
+                format!("\"{outward}\" ({name})")
+            } else {
+                format!("\"{outward}\" / \"{inward}\" ({name})")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Maps `issue_key relation other_issue_key` onto Jira's inward and outward sides.
+fn plan_link(
+    types: &[Value],
+    issue_key: &str,
+    relation: &str,
+    other_issue_key: &str,
+    link_type: Option<&str>,
+) -> ClientResult<LinkPlan> {
+    let usable: Vec<(&str, &str, &str)> = types.iter().filter_map(link_type_parts).collect();
+    if usable.is_empty() {
+        return Err(ClientError::upstream(
+            "Jira returned no usable issue link types",
+        ));
+    }
+    let scoped: Vec<(&str, &str, &str)> = match link_type {
+        None => usable.clone(),
+        Some(wanted) => {
+            let want_name = normalize_phrase(wanted);
+            let found: Vec<(&str, &str, &str)> = usable
+                .iter()
+                .copied()
+                .filter(|(name, _, _)| normalize_phrase(name) == want_name)
+                .collect();
+            if found.is_empty() {
+                let names: Vec<&str> = usable.iter().map(|(name, _, _)| *name).collect();
+                return Err(ClientError::invalid(format!(
+                    "link_type {wanted:?} is not a link type on this Jira site; available: {}",
+                    names.join(", ")
+                )));
+            }
+            found
+        }
+    };
+
+    let want = normalize_phrase(relation);
+    let matched: Vec<(&str, &str, &str)> = scoped
+        .iter()
+        .copied()
+        .filter(|(_, inward, outward)| {
+            normalize_phrase(outward) == want || normalize_phrase(inward) == want
+        })
+        .collect();
+    match matched.as_slice() {
+        [] if link_type.is_some() => {
+            let names: Vec<&str> = scoped.iter().map(|(name, _, _)| *name).collect();
+            Err(ClientError::invalid(format!(
+                "relation {relation:?} is not a relation of link type {} on this Jira site; use one of: {}",
+                names.join(", "),
+                relation_phrases(&scoped)
+            )))
+        }
+        [] => Err(ClientError::invalid(format!(
+            "relation {relation:?} is not a relation on this Jira site; use one of: {}",
+            available_relations(types)
+        ))),
+        [(name, inward, outward)] => {
+            if normalize_phrase(outward) == want {
+                Ok(LinkPlan {
+                    type_name: name.to_string(),
+                    relation: outward.to_string(),
+                    inward_issue: issue_key.to_string(),
+                    outward_issue: other_issue_key.to_string(),
+                })
+            } else {
+                Ok(LinkPlan {
+                    type_name: name.to_string(),
+                    relation: inward.to_string(),
+                    inward_issue: other_issue_key.to_string(),
+                    outward_issue: issue_key.to_string(),
+                })
+            }
+        }
+        many => {
+            let names: Vec<&str> = many.iter().map(|(name, _, _)| *name).collect();
+            Err(ClientError::invalid(format!(
+                "relation {relation:?} is ambiguous on this Jira site: it belongs to link types {}; pass link_type to choose one",
+                names.join(", ")
+            )))
+        }
+    }
+}
+
+/// The `issueLink` POST body: the type name, then the inward and outward issues.
+fn link_payload(plan: &LinkPlan) -> Value {
+    json!({
+        "type": { "name": plan.type_name },
+        "inwardIssue": { "key": plan.inward_issue },
+        "outwardIssue": { "key": plan.outward_issue },
+    })
+}
+
+/// One link read from `issue_key`'s side: the other issue is whichever side holds it; None when neither does.
+fn slim_issue_link(issue_key: &str, entry: &Value) -> Option<Value> {
+    let link_type = entry.get("type");
+    let (other, relation) = match (entry.get("outwardIssue"), entry.get("inwardIssue")) {
+        (Some(other), _) if other.is_object() => (other, link_type.and_then(|t| t.get("outward"))),
+        (_, Some(other)) if other.is_object() => (other, link_type.and_then(|t| t.get("inward"))),
+        _ => return None,
+    };
+
+    let relation = relation.and_then(Value::as_str);
+    let other_key = other.get("key").and_then(Value::as_str);
+    let fields = other.get("fields");
+    let statement = match (relation, other_key) {
+        (Some(rel), Some(key)) => json!(format!("{issue_key} {rel} {key}")),
+        _ => Value::Null,
+    };
+    Some(json!({
+        "link_id": entry.get("id").cloned().unwrap_or(Value::Null),
+        "link_type": link_type.and_then(|t| t.get("name")).and_then(Value::as_str),
+        "relation": relation,
+        "other_issue": {
+            "key": other_key,
+            "summary": fields.and_then(|f| f.get("summary")).and_then(Value::as_str),
+            "status": fields
+                .and_then(|f| f.get("status"))
+                .and_then(|s| s.get("name"))
+                .and_then(Value::as_str),
+        },
+        "statement": statement,
+    }))
 }
 
 fn plain_text_to_adf(text: &str) -> Value {
@@ -1838,6 +2487,472 @@ mod tests {
                 "created": null,
                 "author": null
             })
+        );
+    }
+
+    #[test]
+    fn clean_labels_trims_dedupes_and_keeps_order() {
+        let input = ["  qa ", "qa", "backend"].map(String::from);
+        assert_eq!(
+            clean_labels("add_labels", &input).unwrap(),
+            vec!["qa", "backend"]
+        );
+        assert_eq!(
+            clean_labels("add_labels", &[]).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn clean_labels_rejects_blank_and_whitespace() {
+        let err = clean_labels("add_labels", &["a b".to_string()]).unwrap_err();
+        assert_eq!(
+            err,
+            ClientError::invalid(
+                r#"add_labels[0] must not contain whitespace (Jira labels are single words), got "a b""#
+            )
+        );
+        let err = clean_labels("labels", &["x".to_string(), " ".to_string()]).unwrap_err();
+        assert_eq!(err, ClientError::invalid("labels[1] must not be blank"));
+    }
+
+    #[test]
+    fn version_refs_rejects_non_numeric_id_only_when_as_ids() {
+        assert_eq!(
+            version_refs("add_fix_versions", &[" 2.4.0 ".to_string()], false).unwrap(),
+            vec!["2.4.0"]
+        );
+        assert_eq!(
+            version_refs(
+                "add_fix_versions",
+                &["1.0 beta".to_string(), "1.0 beta".to_string()],
+                false
+            )
+            .unwrap(),
+            vec!["1.0 beta"]
+        );
+        let err = version_refs("add_fix_versions", &["2.4.0".to_string()], true).unwrap_err();
+        assert_eq!(
+            err,
+            ClientError::invalid(
+                r#"add_fix_versions[0] must be a numeric version id because fix_versions_as_ids is true, got "2.4.0""#
+            )
+        );
+        assert_eq!(
+            version_refs("add_fix_versions", &["10001".to_string()], true).unwrap(),
+            vec!["10001"]
+        );
+    }
+
+    #[test]
+    fn update_fields_payload_uses_update_ops_for_labels_and_versions() {
+        let changes = FieldChanges {
+            add_labels: vec!["qa".into(), " backend ".into()],
+            remove_labels: vec!["old".into()],
+            add_fix_versions: vec!["2.4.0".into()],
+            remove_fix_versions: vec!["2.3.0".into()],
+            fix_versions_as_ids: false,
+            parent: Some(" PROJ-1 ".into()),
+            priority: Some("High".into()),
+        };
+        let (payload, applied) = update_fields_payload(&changes).unwrap();
+        assert_eq!(
+            payload,
+            json!({
+                "update": {
+                    "labels": [{"add": "qa"}, {"add": "backend"}, {"remove": "old"}],
+                    "fixVersions": [{"add": {"name": "2.4.0"}}, {"remove": {"name": "2.3.0"}}]
+                },
+                "fields": {"parent": {"key": "PROJ-1"}, "priority": {"name": "High"}}
+            })
+        );
+        assert_eq!(
+            applied,
+            json!({
+                "labels_added": ["qa", "backend"],
+                "labels_removed": ["old"],
+                "fix_versions_added": ["2.4.0"],
+                "fix_versions_removed": ["2.3.0"],
+                "parent": "PROJ-1",
+                "priority": "High"
+            })
+        );
+        assert!(payload["fields"].get("labels").is_none());
+        assert!(payload["fields"].get("fixVersions").is_none());
+    }
+
+    #[test]
+    fn update_fields_payload_omits_empty_sections() {
+        let ids = FieldChanges {
+            add_fix_versions: vec!["10001".into()],
+            fix_versions_as_ids: true,
+            ..Default::default()
+        };
+        let (payload, applied) = update_fields_payload(&ids).unwrap();
+        assert_eq!(
+            payload,
+            json!({"update": {"fixVersions": [{"add": {"id": "10001"}}]}})
+        );
+        assert_eq!(applied, json!({"fix_versions_added": ["10001"]}));
+
+        let parent_only = FieldChanges {
+            parent: Some("PROJ-9".into()),
+            ..Default::default()
+        };
+        let (payload, applied) = update_fields_payload(&parent_only).unwrap();
+        assert_eq!(payload, json!({"fields": {"parent": {"key": "PROJ-9"}}}));
+        assert_eq!(applied, json!({"parent": "PROJ-9"}));
+    }
+
+    #[test]
+    fn update_fields_payload_rejects_conflicts_and_nothing_to_change() {
+        let err = update_fields_payload(&FieldChanges::default()).unwrap_err();
+        assert_eq!(
+            err,
+            ClientError::invalid(
+                "nothing to change: give at least one of add_labels, remove_labels, add_fix_versions, remove_fix_versions, parent, priority"
+            )
+        );
+        let both_labels = FieldChanges {
+            add_labels: vec!["x".into()],
+            remove_labels: vec!["x".into()],
+            ..Default::default()
+        };
+        let err = update_fields_payload(&both_labels).unwrap_err();
+        assert_eq!(
+            err,
+            ClientError::invalid(r#"label "x" is in both add_labels and remove_labels"#)
+        );
+        let both_versions = FieldChanges {
+            add_fix_versions: vec!["2.4.0".into()],
+            remove_fix_versions: vec!["2.4.0".into()],
+            ..Default::default()
+        };
+        let err = update_fields_payload(&both_versions).unwrap_err();
+        assert_eq!(
+            err,
+            ClientError::invalid(
+                r#"fix version "2.4.0" is in both add_fix_versions and remove_fix_versions"#
+            )
+        );
+    }
+
+    #[test]
+    fn slim_version_keeps_documented_fields_and_nulls_missing() {
+        let full = json!({
+            "self": "https://example.invalid/rest/api/3/version/10001",
+            "id": "10001",
+            "name": "2.4.0",
+            "description": "Spring release",
+            "archived": false,
+            "released": false,
+            "startDate": "2026-01-05",
+            "releaseDate": "2026-02-01",
+            "overdue": false,
+            "userReleaseDate": "01/Feb/26",
+            "projectId": 10000
+        });
+        assert_eq!(
+            slim_version(&full),
+            json!({
+                "id": "10001",
+                "name": "2.4.0",
+                "description": "Spring release",
+                "released": false,
+                "archived": false,
+                "startDate": "2026-01-05",
+                "releaseDate": "2026-02-01",
+                "overdue": false
+            })
+        );
+        let bare = json!({"id": "10002", "name": "2.5.0", "archived": false, "released": true});
+        assert_eq!(
+            slim_version(&bare),
+            json!({
+                "id": "10002",
+                "name": "2.5.0",
+                "description": null,
+                "released": true,
+                "archived": false,
+                "startDate": null,
+                "releaseDate": null,
+                "overdue": null
+            })
+        );
+        assert_eq!(slim_version(&json!("2.4.0")), Value::Null);
+    }
+
+    /// The example link types of the link tests.
+    fn example_types() -> Vec<Value> {
+        link_types_from(&json!({"issueLinkTypes":[
+            {"id":"10000","name":"Blocks","inward":"is blocked by","outward":"blocks","self":"https://example.invalid/rest/api/3/issueLinkType/10000"},
+            {"id":"10002","name":"Duplicate","inward":"is duplicated by","outward":"duplicates","self":"https://example.invalid/rest/api/3/issueLinkType/10002"},
+            {"id":"10003","name":"Relates","inward":"relates to","outward":"relates to","self":"https://example.invalid/rest/api/3/issueLinkType/10003"}]}))
+        .expect("example link types")
+    }
+
+    fn link_plan(type_name: &str, relation: &str, inward: &str, outward: &str) -> LinkPlan {
+        LinkPlan {
+            type_name: type_name.into(),
+            relation: relation.into(),
+            inward_issue: inward.into(),
+            outward_issue: outward.into(),
+        }
+    }
+
+    #[test]
+    fn plan_link_outward_phrase_puts_first_issue_in_inward_issue() {
+        let types = example_types();
+        assert_eq!(
+            plan_link(&types, "PROJ-1", "blocks", "PROJ-2", None).unwrap(),
+            link_plan("Blocks", "blocks", "PROJ-1", "PROJ-2")
+        );
+        assert_eq!(
+            plan_link(&types, "PROJ-1", "duplicates", "PROJ-2", None).unwrap(),
+            link_plan("Duplicate", "duplicates", "PROJ-1", "PROJ-2")
+        );
+    }
+
+    #[test]
+    fn plan_link_inward_phrase_puts_first_issue_in_outward_issue() {
+        let types = example_types();
+        assert_eq!(
+            plan_link(&types, "PROJ-1", "is blocked by", "PROJ-2", None).unwrap(),
+            link_plan("Blocks", "is blocked by", "PROJ-2", "PROJ-1")
+        );
+        assert_eq!(
+            plan_link(&types, "PROJ-1", "is duplicated by", "PROJ-2", None).unwrap(),
+            link_plan("Duplicate", "is duplicated by", "PROJ-2", "PROJ-1")
+        );
+    }
+
+    #[test]
+    fn plan_link_ignores_case_and_extra_spaces() {
+        let types = example_types();
+        assert_eq!(
+            plan_link(&types, "PROJ-1", "  Is   Blocked BY ", "PROJ-2", None).unwrap(),
+            link_plan("Blocks", "is blocked by", "PROJ-2", "PROJ-1")
+        );
+        assert_eq!(
+            plan_link(&types, "PROJ-1", "Relates   TO", "PROJ-2", None).unwrap(),
+            link_plan("Relates", "relates to", "PROJ-1", "PROJ-2")
+        );
+    }
+
+    #[test]
+    fn plan_link_symmetric_type_matches_once() {
+        let types = example_types();
+        assert_eq!(
+            plan_link(&types, "PROJ-1", "relates to", "PROJ-2", None).unwrap(),
+            link_plan("Relates", "relates to", "PROJ-1", "PROJ-2")
+        );
+    }
+
+    #[test]
+    fn plan_link_rejects_type_name_and_unknown_phrase_with_available_relations() {
+        let types = example_types();
+        let available = r#"use one of: "blocks" / "is blocked by" (Blocks), "duplicates" / "is duplicated by" (Duplicate), "relates to" (Relates)"#;
+        assert_eq!(
+            plan_link(&types, "PROJ-1", "Duplicate", "PROJ-2", None).unwrap_err(),
+            ClientError::invalid(format!(
+                r#"relation "Duplicate" is not a relation on this Jira site; {available}"#
+            ))
+        );
+        assert_eq!(
+            plan_link(&types, "PROJ-1", "blokcs", "PROJ-2", None).unwrap_err(),
+            ClientError::invalid(format!(
+                r#"relation "blokcs" is not a relation on this Jira site; {available}"#
+            ))
+        );
+    }
+
+    #[test]
+    fn plan_link_ambiguous_phrase_needs_link_type() {
+        let mut types = example_types();
+        types.push(
+            json!({"id":"10050","name":"Depends","inward":"is blocked by","outward":"depends on"}),
+        );
+        assert_eq!(
+            plan_link(&types, "PROJ-1", "is blocked by", "PROJ-2", None).unwrap_err(),
+            ClientError::invalid(
+                r#"relation "is blocked by" is ambiguous on this Jira site: it belongs to link types Blocks, Depends; pass link_type to choose one"#
+            )
+        );
+        assert_eq!(
+            plan_link(&types, "PROJ-1", "is blocked by", "PROJ-2", Some("depends")).unwrap(),
+            link_plan("Depends", "is blocked by", "PROJ-2", "PROJ-1")
+        );
+    }
+
+    #[test]
+    fn plan_link_rejects_unknown_link_type() {
+        let types = example_types();
+        assert_eq!(
+            plan_link(&types, "PROJ-1", "blocks", "PROJ-2", Some("Nope")).unwrap_err(),
+            ClientError::invalid(
+                r#"link_type "Nope" is not a link type on this Jira site; available: Blocks, Duplicate, Relates"#
+            )
+        );
+    }
+
+    #[test]
+    fn plan_link_skips_types_with_a_missing_phrase() {
+        let mut types = example_types();
+        types.push(json!({"id":"10060","name":"Broken","inward":null,"outward":"breaks"}));
+        assert_eq!(
+            plan_link(&types, "PROJ-1", "breaks", "PROJ-2", None).unwrap_err(),
+            ClientError::invalid(
+                r#"relation "breaks" is not a relation on this Jira site; use one of: "blocks" / "is blocked by" (Blocks), "duplicates" / "is duplicated by" (Duplicate), "relates to" (Relates)"#
+            )
+        );
+    }
+
+    #[test]
+    fn plan_link_with_no_usable_types_is_an_upstream_error() {
+        let message = "Jira returned no usable issue link types";
+        assert_eq!(
+            plan_link(&[], "PROJ-1", "blocks", "PROJ-2", None).unwrap_err(),
+            ClientError::upstream(message)
+        );
+        let broken = vec![json!({"id": "1", "name": "Broken"})];
+        assert_eq!(
+            plan_link(&broken, "PROJ-1", "blocks", "PROJ-2", None).unwrap_err(),
+            ClientError::upstream(message)
+        );
+    }
+
+    #[test]
+    fn plan_link_with_link_type_lists_only_that_types_phrases() {
+        let types = example_types();
+        assert_eq!(
+            plan_link(&types, "PROJ-1", "duplicates", "PROJ-2", Some("blocks")).unwrap_err(),
+            ClientError::invalid(
+                r#"relation "duplicates" is not a relation of link type Blocks on this Jira site; use one of: "blocks" / "is blocked by" (Blocks)"#
+            )
+        );
+        assert_eq!(
+            plan_link(&types, "PROJ-1", "blocks", "PROJ-2", Some("Relates")).unwrap_err(),
+            ClientError::invalid(
+                r#"relation "blocks" is not a relation of link type Relates on this Jira site; use one of: "relates to" (Relates)"#
+            )
+        );
+    }
+
+    #[test]
+    fn path_key_trims_and_rejects_blank_and_dot_segments() {
+        assert_eq!(path_key("issue_key", " PROJ-1 "), Ok("PROJ-1"));
+        assert_eq!(
+            path_key("issue_key", "  "),
+            Err(ClientError::invalid("issue_key must not be empty"))
+        );
+        for dot in [".", ".."] {
+            assert_eq!(
+                path_key("project_key", dot),
+                Err(ClientError::invalid(
+                    "project_key must not be \".\" or \"..\"",
+                ))
+            );
+        }
+        assert_eq!(path_key("issue_key", "a/../b"), Ok("a/../b"));
+    }
+
+    #[test]
+    fn numeric_id_trims_and_rejects_non_digits() {
+        assert_eq!(numeric_id("link_id", " 20001 "), Ok("20001"));
+        assert_eq!(
+            numeric_id("comment_id", "10042?notifyUsers=false"),
+            Err(ClientError::invalid(
+                r#"comment_id must be a numeric id, got "10042?notifyUsers=false""#
+            ))
+        );
+        for dot in [".", ".."] {
+            assert_eq!(
+                numeric_id("comment_id", dot),
+                Err(ClientError::invalid(format!(
+                    "comment_id must be a numeric id, got {dot:?}"
+                )))
+            );
+        }
+        assert_eq!(
+            numeric_id("comment_id", ""),
+            Err(ClientError::invalid("comment_id must not be empty"))
+        );
+    }
+
+    #[test]
+    fn normalize_phrase_trims_lowercases_and_collapses_whitespace() {
+        assert_eq!(normalize_phrase("  Is\t BLOCKED   by "), "is blocked by");
+        assert_eq!(normalize_phrase("   "), "");
+    }
+
+    #[test]
+    fn link_payload_names_type_and_both_sides() {
+        assert_eq!(
+            link_payload(&link_plan("Blocks", "blocks", "PROJ-1", "PROJ-2")),
+            json!({"type":{"name":"Blocks"},"inwardIssue":{"key":"PROJ-1"},"outwardIssue":{"key":"PROJ-2"}})
+        );
+    }
+
+    #[test]
+    fn slim_issue_link_reads_direction_from_which_side_is_present() {
+        let outward_entry = json!({"id":"20001","type":{"id":"10000","name":"Blocks","inward":"is blocked by","outward":"blocks"},"outwardIssue":{"id":"1","key":"PROJ-2","fields":{"summary":"Ship the importer","status":{"name":"To Do"}}}});
+        let inward_entry = json!({"id":"20002","type":{"id":"10000","name":"Blocks","inward":"is blocked by","outward":"blocks"},"inwardIssue":{"id":"2","key":"PROJ-3","fields":{"summary":"Design the schema","status":{"name":"Done"}}}});
+        assert_eq!(
+            slim_issue_link("PROJ-1", &outward_entry),
+            Some(
+                json!({"link_id":"20001","link_type":"Blocks","relation":"blocks",
+                "other_issue":{"key":"PROJ-2","summary":"Ship the importer","status":"To Do"},
+                "statement":"PROJ-1 blocks PROJ-2"})
+            )
+        );
+        assert_eq!(
+            slim_issue_link("PROJ-1", &inward_entry),
+            Some(
+                json!({"link_id":"20002","link_type":"Blocks","relation":"is blocked by",
+                "other_issue":{"key":"PROJ-3","summary":"Design the schema","status":"Done"},
+                "statement":"PROJ-1 is blocked by PROJ-3"})
+            )
+        );
+        let neither = json!({"id":"20003","type":{"id":"10000","name":"Blocks","inward":"is blocked by","outward":"blocks"}});
+        assert_eq!(slim_issue_link("PROJ-1", &neither), None);
+    }
+
+    #[test]
+    fn listed_relation_round_trips_through_plan_link() {
+        let types = example_types();
+        let outward_entry = json!({"id":"20001","type":{"name":"Blocks","inward":"is blocked by","outward":"blocks"},"outwardIssue":{"key":"PROJ-2"}});
+        let inward_entry = json!({"id":"20002","type":{"name":"Blocks","inward":"is blocked by","outward":"blocks"},"inwardIssue":{"key":"PROJ-3"}});
+
+        let slim = slim_issue_link("PROJ-1", &outward_entry).expect("outward link");
+        let other = slim["other_issue"]["key"].as_str().expect("other key");
+        let relation = slim["relation"].as_str().expect("relation");
+        assert_eq!(
+            plan_link(&types, "PROJ-1", relation, other, None).unwrap(),
+            link_plan("Blocks", "blocks", "PROJ-1", "PROJ-2")
+        );
+
+        let slim = slim_issue_link("PROJ-1", &inward_entry).expect("inward link");
+        let other = slim["other_issue"]["key"].as_str().expect("other key");
+        let relation = slim["relation"].as_str().expect("relation");
+        assert_eq!(
+            plan_link(&types, "PROJ-1", relation, other, None).unwrap(),
+            link_plan("Blocks", "is blocked by", "PROJ-3", "PROJ-1")
+        );
+    }
+
+    #[test]
+    fn link_types_from_requires_an_issue_link_types_list() {
+        assert_eq!(
+            link_types_from(&json!({"oops": true})).unwrap_err(),
+            ClientError::upstream("Jira link types response had no issueLinkTypes list")
+        );
+    }
+
+    #[test]
+    fn slim_link_type_nulls_missing_fields() {
+        assert_eq!(
+            slim_link_type(&json!({"id": "1", "name": "Blocks"})),
+            json!({"id": "1", "name": "Blocks", "outward": null, "inward": null})
         );
     }
 }

@@ -71,6 +71,10 @@ fn default_jira_content_format() -> String {
     "plain".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Quote `s` as one POSIX shell word, escaping embedded single quotes.
 fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -129,6 +133,114 @@ struct CreateIssueParams {
     /// When `description` is set: `plain` (default) or `adf` (JSON string of full ADF document)
     #[serde(default = "default_jira_content_format")]
     description_content_format: String,
+    /// Optional labels for the new issue, e.g. `["backend","qa"]`. Each label is a single word (no spaces).
+    #[serde(default)]
+    labels: Option<Vec<String>>,
+    /// Optional fix versions, by version **name** as shown in Jira (e.g. `["2.4.0"]`); look them up with `jira_list_project_versions`. Give version ids instead when `fix_versions_as_ids` is true.
+    #[serde(default)]
+    fix_versions: Option<Vec<String>>,
+    /// When true, `fix_versions` holds numeric version ids from `jira_list_project_versions` instead of names. Default false.
+    #[serde(default)]
+    fix_versions_as_ids: bool,
+    /// Optional parent issue key, e.g. `PROJ-12`: the epic for a story or task, or the parent of a sub-task (Jira requires it for sub-task issue types).
+    #[serde(default)]
+    parent: Option<String>,
+    /// Optional priority **name** as shown in Jira, e.g. `High`.
+    #[serde(default)]
+    priority: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct UpdateFieldsParams {
+    /// Jira issue key, e.g. `PROJ-123`
+    issue_key: String,
+    /// Labels to add, e.g. `["qa"]`. Labels already on the issue are kept. Each label is a single word (no spaces).
+    #[serde(default)]
+    add_labels: Option<Vec<String>>,
+    /// Labels to remove, e.g. `["wip"]`. Other labels on the issue are kept.
+    #[serde(default)]
+    remove_labels: Option<Vec<String>>,
+    /// Fix versions to add, by version **name** as shown in Jira (e.g. `["2.4.0"]`); look them up with `jira_list_project_versions`. Fix versions already on the issue are kept.
+    #[serde(default)]
+    add_fix_versions: Option<Vec<String>>,
+    /// Fix versions to remove, by version **name**. Other fix versions on the issue are kept.
+    #[serde(default)]
+    remove_fix_versions: Option<Vec<String>>,
+    /// When true, `add_fix_versions` and `remove_fix_versions` hold numeric version ids from `jira_list_project_versions` instead of names. Default false.
+    #[serde(default)]
+    fix_versions_as_ids: bool,
+    /// New parent issue key, e.g. `PROJ-12`: the epic for a story or task, or the parent of a sub-task. Replaces the current parent. Omit to leave the parent unchanged.
+    #[serde(default)]
+    parent: Option<String>,
+    /// New priority **name** as shown in Jira, e.g. `High`. Replaces the current priority. Omit to leave it unchanged.
+    #[serde(default)]
+    priority: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ListProjectVersionsParams {
+    /// Project key, e.g. `PROJ`
+    project_key: String,
+    /// When true, return only versions that are neither released nor archived. Default false returns every version.
+    #[serde(default)]
+    unreleased_only: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct UpdateCommentParams {
+    /// Jira issue key, e.g. `PROJ-123`
+    issue_key: String,
+    /// Numeric id of the comment to edit, from `jira_get_issue` (`comments[].id`)
+    comment_id: String,
+    /// New comment body, replacing the old one: plain text if `content_format` is `plain`, or a **JSON string** of a full ADF document `{"type":"doc","version":1,"content":[...]}` if `content_format` is `adf`
+    comment: String,
+    /// `plain` (default): each line becomes a paragraph. `adf`: `comment` must be valid ADF document JSON (headings, lists, links, code blocks, etc.).
+    #[serde(default = "default_jira_content_format")]
+    content_format: String,
+    /// Default true: Jira notifies users about the edit as usual. false sends `notifyUsers=false`, asking Jira not to send notifications for this edit.
+    #[serde(default = "default_true")]
+    notify: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DeleteCommentParams {
+    /// Jira issue key, e.g. `PROJ-123`
+    issue_key: String,
+    /// Numeric id of the comment to delete, from `jira_get_issue` (`comments[].id`)
+    comment_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ListLinkTypesParams {}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct LinkIssuesParams {
+    /// The issue the sentence starts with, e.g. `PROJ-1` in "PROJ-1 blocks PROJ-2"
+    issue_key: String,
+    /// The relation phrase between the two issues, exactly as this Jira site words it, e.g. `blocks`, `is blocked by`, `duplicates`, `is duplicated by`, `relates to`. Case and extra spaces are ignored. `jira_list_link_types` lists the phrases this site accepts.
+    relation: String,
+    /// The issue the sentence ends with, e.g. `PROJ-2` in "PROJ-1 blocks PROJ-2"
+    other_issue_key: String,
+    /// Only needed when the same relation phrase belongs to more than one link type: the link type **name** from `jira_list_link_types`, e.g. `Blocks`.
+    #[serde(default)]
+    link_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ListIssueLinksParams {
+    /// Jira issue key, e.g. `PROJ-123`
+    issue_key: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DeleteIssueLinkParams {
+    /// Numeric id of the link to delete, from `jira_list_issue_links` (`links[].link_id`)
+    link_id: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -937,7 +1049,7 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_create_issue",
-        description = "Create a Jira issue (POST /rest/api/3/issue): project_key, issue_type name (e.g. Task), summary, and optional description. Optional description uses description_content_format plain (default) or adf (JSON string of full ADF document). Same ADF rules as jira_add_comment. Prefer ADF over plain text for better structure and formatting."
+        description = "Create a Jira issue (POST /rest/api/3/issue): project_key, issue_type name (e.g. Task), summary, and optional description. Optional description uses description_content_format plain (default) or adf (JSON string of full ADF document). Same ADF rules as jira_add_comment. Prefer ADF over plain text for better structure and formatting. Optional setup in the same request: labels, fix_versions (version names, or ids with fix_versions_as_ids=true; see jira_list_project_versions), parent (key of the epic or parent issue) and priority (name, e.g. High). Jira rejects the whole create with a 400 if one of them is not valid for the project, and then no issue is created. To put the new issue in a sprint, call jira_move_to_sprint with the returned key. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
     )]
     async fn jira_create_issue(
         &self,
@@ -954,8 +1066,188 @@ impl AtlassianMcp {
                     .map_err(ErrorData::from)?,
             ),
         };
+        let extras = jira::IssueExtras {
+            labels: p.labels.unwrap_or_default(),
+            fix_versions: p.fix_versions.unwrap_or_default(),
+            fix_versions_as_ids: p.fix_versions_as_ids,
+            parent: p.parent,
+            priority: p.priority,
+        };
         let value = jira
-            .create_issue(&p.project_key, &p.issue_type, &p.summary, desc)
+            .create_issue(&p.project_key, &p.issue_type, &p.summary, desc, &extras)
+            .await
+            .map_err(ErrorData::from)?;
+
+        serde_json::to_string_pretty(&value)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))
+    }
+
+    #[tool(
+        name = "jira_update_fields",
+        description = "Change labels, fix versions, parent and priority on an existing Jira issue in one request (PUT /rest/api/3/issue/{key}). Labels and fix versions are only ever added or removed one by one (add_labels, remove_labels, add_fix_versions, remove_fix_versions): values already on the issue that you do not name are kept, so this tool cannot wipe the existing list. To move an issue from one fix version to another, name the old one in remove_fix_versions and the new one in add_fix_versions. Fix versions are given by name (see jira_list_project_versions), or by id when fix_versions_as_ids is true. parent takes the key of the new parent issue (the epic for a story or task, or the parent of a sub-task) and replaces the current parent. priority takes a priority name such as High and replaces the current priority. Give at least one change. Jira applies the request as a whole: if it answers 400 (for example for a version that does not exist in the project), nothing was changed. Removing a label or version that is not on the issue is not an error. Summary, description and assignee have their own tools (jira_update_summary, jira_update_description, jira_set_assignee). Returns ok, issue_key and applied, the changes that were sent. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+    )]
+    async fn jira_update_fields(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<UpdateFieldsParams>,
+    ) -> Result<String, ErrorData> {
+        let creds = Self::resolve(&parts)?;
+        let jira = JiraClient::new(self.http.clone(), &creds);
+        let changes = jira::FieldChanges {
+            add_labels: p.add_labels.unwrap_or_default(),
+            remove_labels: p.remove_labels.unwrap_or_default(),
+            add_fix_versions: p.add_fix_versions.unwrap_or_default(),
+            remove_fix_versions: p.remove_fix_versions.unwrap_or_default(),
+            fix_versions_as_ids: p.fix_versions_as_ids,
+            parent: p.parent,
+            priority: p.priority,
+        };
+        let value = jira
+            .update_fields(&p.issue_key, &changes)
+            .await
+            .map_err(ErrorData::from)?;
+
+        serde_json::to_string_pretty(&value)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))
+    }
+
+    #[tool(
+        name = "jira_list_project_versions",
+        description = "List a Jira project's versions (releases) via GET /rest/api/3/project/{key}/versions: id, name, description, released, archived, startDate, releaseDate and overdue for each. Use a version's name (or id) as a fix version in jira_update_fields or jira_create_issue. unreleased_only=true keeps only versions that are neither released nor archived, the usual candidates for a fix version. Read-only. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+    )]
+    async fn jira_list_project_versions(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ListProjectVersionsParams>,
+    ) -> Result<String, ErrorData> {
+        let creds = Self::resolve(&parts)?;
+        let jira = JiraClient::new(self.http.clone(), &creds);
+        let value = jira
+            .list_project_versions(&p.project_key, p.unreleased_only)
+            .await
+            .map_err(ErrorData::from)?;
+
+        serde_json::to_string_pretty(&value)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))
+    }
+
+    #[tool(
+        name = "jira_update_comment",
+        description = "Replace the body of an existing Jira comment (PUT /rest/api/3/issue/{key}/comment/{id}). comment_id comes from jira_get_issue (comments[].id). The new body replaces the old one entirely, so to amend a comment send its full new text. Same content_format rules as jira_add_comment: plain (default) or adf (JSON string of a full ADF document; prefer it for formatting and @mentions). notify defaults to true; notify=false sends notifyUsers=false, asking Jira not to send notifications for this edit. Jira lets you edit your own comments, or any comment with the Edit all comments permission. Returns the updated comment: id, author, created, updated and plain-text body. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+    )]
+    async fn jira_update_comment(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<UpdateCommentParams>,
+    ) -> Result<String, ErrorData> {
+        let creds = Self::resolve(&parts)?;
+        let jira = JiraClient::new(self.http.clone(), &creds);
+        let body = jira::document_from_content_format(&p.content_format, &p.comment)
+            .map_err(ErrorData::from)?;
+        let value = jira
+            .update_comment(&p.issue_key, &p.comment_id, body, p.notify)
+            .await
+            .map_err(ErrorData::from)?;
+
+        serde_json::to_string_pretty(&value)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))
+    }
+
+    #[tool(
+        name = "jira_delete_comment",
+        description = "Permanently delete a comment from a Jira issue (DELETE /rest/api/3/issue/{key}/comment/{id}). IRREVERSIBLE: there is no undo and no trash, so read the comment with jira_get_issue first if its text may still be needed. comment_id comes from jira_get_issue (comments[].id). Jira's API has no option to control notifications for a comment delete, so this tool has none. Jira lets you delete your own comments, or any comment with the Delete all comments permission. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+    )]
+    async fn jira_delete_comment(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<DeleteCommentParams>,
+    ) -> Result<String, ErrorData> {
+        let creds = Self::resolve(&parts)?;
+        let jira = JiraClient::new(self.http.clone(), &creds);
+        let value = jira
+            .delete_comment(&p.issue_key, &p.comment_id)
+            .await
+            .map_err(ErrorData::from)?;
+
+        serde_json::to_string_pretty(&value)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))
+    }
+
+    #[tool(
+        name = "jira_list_link_types",
+        description = "List the issue link types configured on this Jira site (GET /rest/api/3/issueLinkType): id, name and the two relation phrases of each type, outward (e.g. blocks) and inward (e.g. is blocked by). Either phrase is a valid relation for jira_link_issues. Link types are configured per site, so read them here instead of guessing. Read-only. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+    )]
+    async fn jira_list_link_types(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(_): Parameters<ListLinkTypesParams>,
+    ) -> Result<String, ErrorData> {
+        let creds = Self::resolve(&parts)?;
+        let jira = JiraClient::new(self.http.clone(), &creds);
+        let value = jira.list_link_types().await.map_err(ErrorData::from)?;
+
+        serde_json::to_string_pretty(&value)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))
+    }
+
+    #[tool(
+        name = "jira_link_issues",
+        description = "Link two Jira issues (POST /rest/api/3/issueLink). The arguments read as one sentence, issue_key relation other_issue_key: issue_key=PROJ-1, relation=blocks, other_issue_key=PROJ-2 means PROJ-1 blocks PROJ-2; with relation=is blocked by it means PROJ-1 is blocked by PROJ-2. relation is one of this site's own phrases (blocks, is blocked by, duplicates, is duplicated by, relates to, ...), checked against the site's link types on every call; the tool works out Jira's inward and outward sides from the phrase, so there is no direction argument to get backwards. An unknown phrase fails with the list of phrases this site accepts and creates nothing. If one phrase belongs to two link types, pass link_type (the type's name). Returns statement, the sentence that is now true, e.g. \"PROJ-1 blocks PROJ-2\"; the link shows on both issues. Creating a link that already exists changes nothing. Does not change status or any other field. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+    )]
+    async fn jira_link_issues(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<LinkIssuesParams>,
+    ) -> Result<String, ErrorData> {
+        let creds = Self::resolve(&parts)?;
+        let jira = JiraClient::new(self.http.clone(), &creds);
+        let value = jira
+            .link_issues(
+                &p.issue_key,
+                &p.relation,
+                &p.other_issue_key,
+                p.link_type.as_deref(),
+            )
+            .await
+            .map_err(ErrorData::from)?;
+
+        serde_json::to_string_pretty(&value)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))
+    }
+
+    #[tool(
+        name = "jira_list_issue_links",
+        description = "List the links on a Jira issue (GET /rest/api/3/issue/{key}?fields=issuelinks). Each link has link_id, link_type, relation (the phrase as seen from this issue), other_issue (key, summary, status) and statement, a ready-made sentence such as \"PROJ-1 is blocked by PROJ-3\". link_id feeds jira_delete_issue_link. Read-only. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+    )]
+    async fn jira_list_issue_links(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ListIssueLinksParams>,
+    ) -> Result<String, ErrorData> {
+        let creds = Self::resolve(&parts)?;
+        let jira = JiraClient::new(self.http.clone(), &creds);
+        let value = jira
+            .list_issue_links(&p.issue_key)
+            .await
+            .map_err(ErrorData::from)?;
+
+        serde_json::to_string_pretty(&value)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))
+    }
+
+    #[tool(
+        name = "jira_delete_issue_link",
+        description = "Delete one issue link by link_id (DELETE /rest/api/3/issueLink/{linkId}); get the id from jira_list_issue_links. The link disappears from both issues; the issues themselves are not changed. There is no undo, but the same link can be created again with jira_link_issues. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+    )]
+    async fn jira_delete_issue_link(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<DeleteIssueLinkParams>,
+    ) -> Result<String, ErrorData> {
+        let creds = Self::resolve(&parts)?;
+        let jira = JiraClient::new(self.http.clone(), &creds);
+        let value = jira
+            .delete_issue_link(&p.link_id)
             .await
             .map_err(ErrorData::from)?;
 

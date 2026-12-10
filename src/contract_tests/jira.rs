@@ -14,6 +14,12 @@ use super::harness::{Answer, Mcp, Recorded};
 const ISSUE: &str = "/rest/api/3/issue/SWS-1";
 const ISSUE_COMMENTS: &str = "/rest/api/3/issue/SWS-1/comment";
 const SEARCH_JQL: &str = "/rest/api/3/search/jql";
+const PROJ_ISSUE: &str = "/rest/api/3/issue/PROJ-123";
+const PROJ_VERSIONS: &str = "/rest/api/3/project/PROJ/versions";
+const PROJ1_ISSUE: &str = "/rest/api/3/issue/PROJ-1";
+const PROJ_COMMENT: &str = "/rest/api/3/issue/PROJ-123/comment/10042";
+const LINK_TYPES: &str = "/rest/api/3/issueLinkType";
+const ISSUE_LINK: &str = "/rest/api/3/issueLink";
 
 fn q(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
     pairs
@@ -691,6 +697,1148 @@ async fn create_issue_blank_required_fields_fail_before_request() {
         assert_eq!(err["message"], message);
     }
     assert!(mcp.fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn create_issue_with_extras_posts_them_in_fields() {
+    let mcp = Mcp::start().await;
+    mcp.fake
+        .on("POST", "/rest/api/3/issue", 201, json!({"key": "PROJ-123"}));
+
+    mcp.call(
+        "jira_create_issue",
+        json!({
+            "project_key": "PROJ",
+            "issue_type": "Story",
+            "summary": "Add export",
+            "labels": ["qa"],
+            "fix_versions": ["2.4.0"],
+            "parent": "PROJ-1",
+            "priority": "High",
+        }),
+    )
+    .await;
+    assert_eq!(
+        mcp.fake.only_request().json(),
+        json!({"fields": {
+            "project": {"key": "PROJ"},
+            "issuetype": {"name": "Story"},
+            "summary": "Add export",
+            "labels": ["qa"],
+            "fixVersions": [{"name": "2.4.0"}],
+            "parent": {"key": "PROJ-1"},
+            "priority": {"name": "High"}
+        }})
+    );
+}
+
+#[tokio::test]
+async fn create_issue_sends_version_ids_when_asked() {
+    let mcp = Mcp::start().await;
+    mcp.fake
+        .on("POST", "/rest/api/3/issue", 201, json!({"key": "PROJ-123"}));
+
+    mcp.call(
+        "jira_create_issue",
+        json!({
+            "project_key": "PROJ",
+            "issue_type": "Task",
+            "summary": "Fix",
+            "fix_versions": ["10001"],
+            "fix_versions_as_ids": true,
+        }),
+    )
+    .await;
+    assert_eq!(
+        mcp.fake.only_request().json()["fields"]["fixVersions"],
+        json!([{"id": "10001"}])
+    );
+}
+
+#[tokio::test]
+async fn create_issue_invalid_extras_fail_before_request() {
+    let mcp = Mcp::start().await;
+    let cases = [
+        (
+            json!({"project_key": "PROJ", "issue_type": "Task", "summary": "s", "labels": ["a b"]}),
+            r#"labels[0] must not contain whitespace (Jira labels are single words), got "a b""#,
+        ),
+        (
+            json!({"project_key": "PROJ", "issue_type": "Task", "summary": "s", "fix_versions": ["x"], "fix_versions_as_ids": true}),
+            r#"fix_versions[0] must be a numeric version id because fix_versions_as_ids is true, got "x""#,
+        ),
+    ];
+    for (args, message) in cases {
+        let err = mcp.call_err("jira_create_issue", args).await;
+        assert_eq!(err["code"], -32602);
+        assert_eq!(err["message"], message);
+    }
+    assert!(mcp.fake.requests().is_empty());
+}
+
+// ---- jira_update_fields ----
+
+#[tokio::test]
+async fn update_fields_puts_update_ops_and_fields_in_one_request() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw("PUT", PROJ_ISSUE, 204, "");
+
+    let out = mcp
+        .call(
+            "jira_update_fields",
+            json!({
+                "issue_key": "PROJ-123",
+                "add_labels": ["qa", " backend "],
+                "remove_labels": ["old"],
+                "add_fix_versions": ["2.4.0"],
+                "remove_fix_versions": ["2.3.0"],
+                "fix_versions_as_ids": false,
+                "parent": " PROJ-1 ",
+                "priority": "High",
+            }),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({"ok": true, "issue_key": "PROJ-123", "applied": {
+            "labels_added": ["qa", "backend"],
+            "labels_removed": ["old"],
+            "fix_versions_added": ["2.4.0"],
+            "fix_versions_removed": ["2.3.0"],
+            "parent": "PROJ-1",
+            "priority": "High"
+        }})
+    );
+    let req = mcp.fake.only_request();
+    assert_eq!(req.method, "PUT");
+    assert_eq!(req.path, PROJ_ISSUE);
+    assert_eq!(req.query, None);
+    assert_eq!(
+        req.json(),
+        json!({
+            "update": {
+                "labels": [{"add": "qa"}, {"add": "backend"}, {"remove": "old"}],
+                "fixVersions": [{"add": {"name": "2.4.0"}}, {"remove": {"name": "2.3.0"}}]
+            },
+            "fields": {"parent": {"key": "PROJ-1"}, "priority": {"name": "High"}}
+        })
+    );
+}
+
+#[tokio::test]
+async fn update_fields_never_replaces_label_or_version_lists() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw("PUT", PROJ_ISSUE, 204, "");
+
+    mcp.call(
+        "jira_update_fields",
+        json!({"issue_key": "PROJ-123", "add_labels": ["qa"], "add_fix_versions": ["2.4.0"]}),
+    )
+    .await;
+    let body = mcp.fake.only_request().json();
+    assert_eq!(
+        body,
+        json!({"update": {
+            "labels": [{"add": "qa"}],
+            "fixVersions": [{"add": {"name": "2.4.0"}}]
+        }})
+    );
+    assert!(body.get("fields").is_none());
+}
+
+#[tokio::test]
+async fn update_fields_sends_version_ids_when_asked() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw("PUT", PROJ_ISSUE, 204, "");
+
+    let out = mcp
+        .call(
+            "jira_update_fields",
+            json!({"issue_key": "PROJ-123", "add_fix_versions": ["10001"], "fix_versions_as_ids": true}),
+        )
+        .await;
+    assert_eq!(
+        mcp.fake.only_request().json(),
+        json!({"update": {"fixVersions": [{"add": {"id": "10001"}}]}})
+    );
+    assert_eq!(
+        out,
+        json!({"ok": true, "issue_key": "PROJ-123", "applied": {"fix_versions_added": ["10001"]}})
+    );
+}
+
+#[tokio::test]
+async fn update_fields_null_and_blank_optionals_count_as_not_given() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw("PUT", PROJ_ISSUE, 204, "");
+
+    mcp.call(
+        "jira_update_fields",
+        json!({"issue_key": "PROJ-123", "add_labels": null, "remove_labels": [], "parent": "  ", "priority": "High"}),
+    )
+    .await;
+    assert_eq!(
+        mcp.fake.only_request().json(),
+        json!({"fields": {"priority": {"name": "High"}}})
+    );
+}
+
+#[tokio::test]
+async fn update_fields_invalid_input_fails_before_request() {
+    let mcp = Mcp::start().await;
+    let cases = [
+        (
+            json!({"issue_key": "PROJ-123"}),
+            "nothing to change: give at least one of add_labels, remove_labels, add_fix_versions, remove_fix_versions, parent, priority",
+        ),
+        (
+            json!({"issue_key": "PROJ-123", "add_labels": ["a b"]}),
+            r#"add_labels[0] must not contain whitespace (Jira labels are single words), got "a b""#,
+        ),
+        (
+            json!({"issue_key": "PROJ-123", "add_labels": [" "]}),
+            "add_labels[0] must not be blank",
+        ),
+        (
+            json!({"issue_key": "PROJ-123", "add_labels": ["x"], "remove_labels": ["x"]}),
+            r#"label "x" is in both add_labels and remove_labels"#,
+        ),
+        (
+            json!({"issue_key": "PROJ-123", "add_fix_versions": ["2.4.0"], "remove_fix_versions": ["2.4.0"]}),
+            r#"fix version "2.4.0" is in both add_fix_versions and remove_fix_versions"#,
+        ),
+        (
+            json!({"issue_key": "PROJ-123", "add_fix_versions": ["2.4.0"], "fix_versions_as_ids": true}),
+            r#"add_fix_versions[0] must be a numeric version id because fix_versions_as_ids is true, got "2.4.0""#,
+        ),
+        (
+            json!({"issue_key": " ", "add_labels": ["x"]}),
+            "issue_key must not be empty",
+        ),
+    ];
+    for (args, message) in cases {
+        let err = mcp.call_err("jira_update_fields", args).await;
+        assert_eq!(err["code"], -32602);
+        assert_eq!(err["message"], message);
+    }
+    assert!(mcp.fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn update_fields_surfaces_jira_400() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on(
+        "PUT",
+        PROJ_ISSUE,
+        400,
+        json!({"errorMessages": [], "errors": {"fixVersions": "Version name '9.9.9' is not valid"}}),
+    );
+
+    let err = mcp
+        .call_err(
+            "jira_update_fields",
+            json!({"issue_key": "PROJ-123", "add_fix_versions": ["9.9.9"]}),
+        )
+        .await;
+    assert_eq!(err["code"], -32603);
+    assert_eq!(
+        err["message"],
+        r#"Jira returned 400 Bad Request: {"errorMessages":[],"errors":{"fixVersions":"Version name '9.9.9' is not valid"}}"#
+    );
+}
+
+// ---- jira_list_project_versions ----
+
+#[tokio::test]
+async fn list_project_versions_slims_and_counts() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on(
+        "GET",
+        PROJ_VERSIONS,
+        200,
+        json!([
+            {
+                "self": "https://example.invalid/rest/api/3/version/10001",
+                "id": "10001",
+                "name": "2.4.0",
+                "description": "Spring release",
+                "archived": false,
+                "released": false,
+                "startDate": "2026-01-05",
+                "releaseDate": "2026-02-01",
+                "overdue": false,
+                "userReleaseDate": "01/Feb/26",
+                "projectId": 10000
+            },
+            {"id": "10002", "name": "2.5.0", "archived": false, "released": true}
+        ]),
+    );
+
+    let out = mcp
+        .call("jira_list_project_versions", json!({"project_key": "PROJ"}))
+        .await;
+    assert_eq!(
+        out,
+        json!({"project_key": "PROJ", "total": 2, "versions": [
+            {
+                "id": "10001",
+                "name": "2.4.0",
+                "description": "Spring release",
+                "released": false,
+                "archived": false,
+                "startDate": "2026-01-05",
+                "releaseDate": "2026-02-01",
+                "overdue": false
+            },
+            {
+                "id": "10002",
+                "name": "2.5.0",
+                "description": null,
+                "released": true,
+                "archived": false,
+                "startDate": null,
+                "releaseDate": null,
+                "overdue": null
+            }
+        ]})
+    );
+    let req = mcp.fake.only_request();
+    assert_eq!(req.method, "GET");
+    assert_eq!(req.path, PROJ_VERSIONS);
+    assert_eq!(req.query, None);
+}
+
+#[tokio::test]
+async fn list_project_versions_unreleased_only_drops_released_and_archived() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on(
+        "GET",
+        PROJ_VERSIONS,
+        200,
+        json!([
+            {"id": "1", "name": "1.0", "released": true, "archived": false},
+            {"id": "2", "name": "0.9", "released": false, "archived": true},
+            {"id": "3", "name": "2.0", "released": false, "archived": false}
+        ]),
+    );
+
+    let out = mcp
+        .call(
+            "jira_list_project_versions",
+            json!({"project_key": "PROJ", "unreleased_only": true}),
+        )
+        .await;
+    assert_eq!(out["total"], 1);
+    assert_eq!(out["versions"][0]["id"], "3");
+    assert_eq!(out["versions"].as_array().map(Vec::len), Some(1));
+}
+
+#[tokio::test]
+async fn list_project_versions_blank_key_and_non_list_reply() {
+    let mcp = Mcp::start().await;
+    let err = mcp
+        .call_err("jira_list_project_versions", json!({"project_key": " "}))
+        .await;
+    assert_eq!(err["code"], -32602);
+    assert_eq!(err["message"], "project_key must not be empty");
+    assert!(mcp.fake.requests().is_empty());
+
+    mcp.fake
+        .on("GET", PROJ_VERSIONS, 200, json!({"oops": true}));
+    let err = mcp
+        .call_err("jira_list_project_versions", json!({"project_key": "PROJ"}))
+        .await;
+    assert_eq!(err["code"], -32603);
+    assert_eq!(
+        err["message"],
+        "Jira project versions response was not a list"
+    );
+}
+
+// ---- jira_update_comment / jira_delete_comment ----
+
+fn comment_reply() -> Value {
+    json!({
+        "id": "10042",
+        "author": {"displayName": "Test User", "emailAddress": "tester@example.com", "accountId": "abc"},
+        "created": "2026-01-02T10:00:00.000+0000",
+        "updated": "2026-01-03T10:00:00.000+0000",
+        "body": {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Fixed text"}]}]},
+        "self": "https://example.invalid/x"
+    })
+}
+
+#[tokio::test]
+async fn update_comment_puts_adf_body_and_returns_slim_comment() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on("PUT", PROJ_COMMENT, 200, comment_reply());
+
+    let out = mcp
+        .call(
+            "jira_update_comment",
+            json!({"issue_key": "PROJ-123", "comment_id": "10042", "comment": "Fixed text"}),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({
+            "id": "10042",
+            "author": {"displayName": "Test User", "emailAddress": "tester@example.com"},
+            "created": "2026-01-02T10:00:00.000+0000",
+            "updated": "2026-01-03T10:00:00.000+0000",
+            "body": "Fixed text"
+        })
+    );
+    let req = mcp.fake.only_request();
+    assert_eq!(req.method, "PUT");
+    assert_eq!(req.path, PROJ_COMMENT);
+    assert_eq!(req.query, None);
+    assert_eq!(
+        req.json(),
+        json!({"body": {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Fixed text"}]}]}})
+    );
+}
+
+#[tokio::test]
+async fn update_comment_notify_false_sends_notify_users_false() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on("PUT", PROJ_COMMENT, 200, comment_reply());
+    mcp.call(
+        "jira_update_comment",
+        json!({"issue_key": "PROJ-123", "comment_id": "10042", "comment": "Fixed text", "notify": false}),
+    )
+    .await;
+    let req = mcp.fake.only_request();
+    assert_eq!(req.path, PROJ_COMMENT);
+    assert_eq!(req.query_pairs(), q(&[("notifyUsers", "false")]));
+
+    let mcp = Mcp::start().await;
+    mcp.fake.on("PUT", PROJ_COMMENT, 200, comment_reply());
+    mcp.call(
+        "jira_update_comment",
+        json!({"issue_key": "PROJ-123", "comment_id": "10042", "comment": "Fixed text", "notify": true}),
+    )
+    .await;
+    assert_eq!(mcp.fake.only_request().query, None);
+}
+
+#[tokio::test]
+async fn update_comment_empty_reply_is_ok() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw("PUT", PROJ_COMMENT, 204, "");
+    let out = mcp
+        .call(
+            "jira_update_comment",
+            json!({"issue_key": "PROJ-123", "comment_id": "10042", "comment": "Fixed text"}),
+        )
+        .await;
+    assert_eq!(out, json!({"ok": true}));
+}
+
+#[tokio::test]
+async fn update_comment_accepts_adf_and_rejects_bad_input_before_request() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on("PUT", PROJ_COMMENT, 200, comment_reply());
+    let adf = r#"{"type":"doc","version":1,"content":[{"type":"heading","attrs":{"level":2},"content":[{"type":"text","text":"Plan"}]}]}"#;
+    mcp.call(
+        "jira_update_comment",
+        json!({"issue_key": "PROJ-123", "comment_id": "10042", "comment": adf, "content_format": "adf"}),
+    )
+    .await;
+    assert_eq!(
+        mcp.fake.only_request().json(),
+        json!({"body": {"type": "doc", "version": 1, "content": [{"type": "heading", "attrs": {"level": 2}, "content": [{"type": "text", "text": "Plan"}]}]}})
+    );
+
+    let cases = [
+        (
+            json!({"issue_key": "PROJ-123", "comment_id": "10042", "comment": "  "}),
+            r#"body text must not be empty when content_format is "plain""#,
+        ),
+        (
+            json!({"issue_key": "PROJ-123", "comment_id": "10042", "comment": "x", "content_format": "markdown"}),
+            r#"content_format must be "plain" or "adf", got "markdown""#,
+        ),
+        (
+            json!({"issue_key": " ", "comment_id": "10042", "comment": "Fixed text"}),
+            "issue_key must not be empty",
+        ),
+        (
+            json!({"issue_key": "PROJ-123", "comment_id": " ", "comment": "Fixed text"}),
+            "comment_id must not be empty",
+        ),
+    ];
+    for (args, message) in cases {
+        let err = mcp.call_err("jira_update_comment", args).await;
+        assert_eq!(err["code"], -32602);
+        assert_eq!(err["message"], message);
+    }
+    assert_eq!(mcp.fake.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn delete_comment_deletes_without_any_query() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw("DELETE", PROJ_COMMENT, 204, "");
+    let out = mcp
+        .call(
+            "jira_delete_comment",
+            json!({"issue_key": "PROJ-123", "comment_id": "10042"}),
+        )
+        .await;
+    assert_eq!(out, json!({"ok": true}));
+    let req = mcp.fake.only_request();
+    assert_eq!(req.method, "DELETE");
+    assert_eq!(req.path, PROJ_COMMENT);
+    assert_eq!(req.query, None);
+
+    let before = mcp.fake.requests().len();
+    let err = mcp
+        .call_err(
+            "jira_delete_comment",
+            json!({"issue_key": "PROJ-123", "comment_id": "10042", "notify": false}),
+        )
+        .await;
+    // rmcp 3.11 turns argument deserialization errors into a tool result with isError, not a JSON-RPC error.
+    assert_eq!(err["isError"], true);
+    let text = err["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(
+        text.starts_with("failed to deserialize parameters:") && text.contains("notify"),
+        "text was {text:?}"
+    );
+    assert_eq!(mcp.fake.requests().len(), before);
+}
+
+#[tokio::test]
+async fn delete_comment_blank_ids_and_upstream_404() {
+    let mcp = Mcp::start().await;
+    let blank_key = mcp
+        .call_err(
+            "jira_delete_comment",
+            json!({"issue_key": " ", "comment_id": "10042"}),
+        )
+        .await;
+    assert_eq!(blank_key["code"], -32602);
+    assert_eq!(blank_key["message"], "issue_key must not be empty");
+    let blank_id = mcp
+        .call_err(
+            "jira_delete_comment",
+            json!({"issue_key": "PROJ-123", "comment_id": " "}),
+        )
+        .await;
+    assert_eq!(blank_id["code"], -32602);
+    assert_eq!(blank_id["message"], "comment_id must not be empty");
+    assert!(mcp.fake.requests().is_empty());
+
+    mcp.fake.on(
+        "DELETE",
+        PROJ_COMMENT,
+        404,
+        json!({"errorMessages": ["Can not find a comment for the id: 10042."]}),
+    );
+    let missing = mcp
+        .call_err(
+            "jira_delete_comment",
+            json!({"issue_key": "PROJ-123", "comment_id": "10042"}),
+        )
+        .await;
+    assert_eq!(missing["code"], -32603);
+    assert_eq!(
+        missing["message"],
+        r#"Jira returned 404 Not Found: {"errorMessages":["Can not find a comment for the id: 10042."]}"#
+    );
+}
+
+// ---- jira_list_link_types / jira_link_issues / jira_list_issue_links / jira_delete_issue_link ----
+
+/// The example link types: Blocks, Duplicate and Relates.
+fn link_types() -> Value {
+    json!({"issueLinkTypes": [
+        {"id": "10000", "name": "Blocks", "inward": "is blocked by", "outward": "blocks", "self": "https://example.invalid/rest/api/3/issueLinkType/10000"},
+        {"id": "10002", "name": "Duplicate", "inward": "is duplicated by", "outward": "duplicates", "self": "https://example.invalid/rest/api/3/issueLinkType/10002"},
+        {"id": "10003", "name": "Relates", "inward": "relates to", "outward": "relates to", "self": "https://example.invalid/rest/api/3/issueLinkType/10003"}
+    ]})
+}
+
+/// The example link types plus Depends, which shares the phrase "is blocked by" with Blocks.
+fn link_types_with_depends() -> Value {
+    let mut types = link_types();
+    types["issueLinkTypes"]
+        .as_array_mut()
+        .expect("link types list")
+        .push(json!({"id": "10050", "name": "Depends", "inward": "is blocked by", "outward": "depends on"}));
+    types
+}
+
+/// The POST body that links PROJ-1 and PROJ-2 with the Blocks type, for the given type name.
+fn link_body(type_name: &str, inward: &str, outward: &str) -> Value {
+    json!({"type": {"name": type_name}, "inwardIssue": {"key": inward}, "outwardIssue": {"key": outward}})
+}
+
+#[tokio::test]
+async fn list_link_types_slims_each_type() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on("GET", LINK_TYPES, 200, link_types());
+    let out = mcp.call("jira_list_link_types", json!({})).await;
+    assert_eq!(
+        out,
+        json!({"link_types": [
+            {"id": "10000", "name": "Blocks", "outward": "blocks", "inward": "is blocked by"},
+            {"id": "10002", "name": "Duplicate", "outward": "duplicates", "inward": "is duplicated by"},
+            {"id": "10003", "name": "Relates", "outward": "relates to", "inward": "relates to"}
+        ]})
+    );
+    let req = mcp.fake.only_request();
+    assert_eq!(req.method, "GET");
+    assert_eq!(req.path, LINK_TYPES);
+
+    let mcp = Mcp::start().await;
+    mcp.fake.on("GET", LINK_TYPES, 200, json!({"oops": true}));
+    let err = mcp.call_err("jira_list_link_types", json!({})).await;
+    assert_eq!(err["code"], -32603);
+    assert_eq!(
+        err["message"],
+        "Jira link types response had no issueLinkTypes list"
+    );
+}
+
+#[tokio::test]
+async fn link_issues_blocks_sends_first_issue_as_inward_issue() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on("GET", LINK_TYPES, 200, link_types());
+    mcp.fake.on_raw("POST", ISSUE_LINK, 201, "");
+    let out = mcp
+        .call(
+            "jira_link_issues",
+            json!({"issue_key": "PROJ-1", "relation": "blocks", "other_issue_key": "PROJ-2"}),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({"ok": true, "link_type": "Blocks", "statement": "PROJ-1 blocks PROJ-2"})
+    );
+    let reqs = mcp.fake.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].method, "GET");
+    assert_eq!(reqs[0].path, LINK_TYPES);
+    assert_eq!(reqs[1].method, "POST");
+    assert_eq!(reqs[1].path, ISSUE_LINK);
+    assert_eq!(
+        reqs[1].json(),
+        json!({"type":{"name":"Blocks"},"inwardIssue":{"key":"PROJ-1"},"outwardIssue":{"key":"PROJ-2"}})
+    );
+}
+
+#[tokio::test]
+async fn link_issues_is_blocked_by_swaps_the_sides() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on("GET", LINK_TYPES, 200, link_types());
+    mcp.fake.on_raw("POST", ISSUE_LINK, 201, "");
+    let out = mcp
+        .call(
+            "jira_link_issues",
+            json!({"issue_key": "PROJ-1", "relation": "is blocked by", "other_issue_key": "PROJ-2"}),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({"ok": true, "link_type": "Blocks", "statement": "PROJ-1 is blocked by PROJ-2"})
+    );
+    let posts = requests_to(&mcp, ISSUE_LINK);
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        posts[0].json(),
+        json!({"type":{"name":"Blocks"},"inwardIssue":{"key":"PROJ-2"},"outwardIssue":{"key":"PROJ-1"}})
+    );
+}
+
+#[tokio::test]
+async fn link_issues_duplicates_and_is_duplicated_by_map_both_ways() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on("GET", LINK_TYPES, 200, link_types());
+    mcp.fake.on_raw("POST", ISSUE_LINK, 201, "");
+    let out = mcp
+        .call(
+            "jira_link_issues",
+            json!({"issue_key": "PROJ-1", "relation": "duplicates", "other_issue_key": "PROJ-2"}),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({"ok": true, "link_type": "Duplicate", "statement": "PROJ-1 duplicates PROJ-2"})
+    );
+    let out = mcp
+        .call(
+            "jira_link_issues",
+            json!({"issue_key": "PROJ-1", "relation": "is duplicated by", "other_issue_key": "PROJ-2"}),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({"ok": true, "link_type": "Duplicate", "statement": "PROJ-1 is duplicated by PROJ-2"})
+    );
+    let posts = requests_to(&mcp, ISSUE_LINK);
+    assert_eq!(posts.len(), 2);
+    assert_eq!(
+        posts[0].json(),
+        json!({"type":{"name":"Duplicate"},"inwardIssue":{"key":"PROJ-1"},"outwardIssue":{"key":"PROJ-2"}})
+    );
+    assert_eq!(
+        posts[1].json(),
+        json!({"type":{"name":"Duplicate"},"inwardIssue":{"key":"PROJ-2"},"outwardIssue":{"key":"PROJ-1"}})
+    );
+}
+
+#[tokio::test]
+async fn link_issues_relates_to_and_messy_case_resolve() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on("GET", LINK_TYPES, 200, link_types());
+    mcp.fake.on_raw("POST", ISSUE_LINK, 201, "");
+    let out = mcp
+        .call(
+            "jira_link_issues",
+            json!({"issue_key": "PROJ-1", "relation": "relates to", "other_issue_key": "PROJ-2"}),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({"ok": true, "link_type": "Relates", "statement": "PROJ-1 relates to PROJ-2"})
+    );
+    let out = mcp
+        .call(
+            "jira_link_issues",
+            json!({"issue_key": "PROJ-1", "relation": "  Is   Blocked BY ", "other_issue_key": "PROJ-2"}),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({"ok": true, "link_type": "Blocks", "statement": "PROJ-1 is blocked by PROJ-2"})
+    );
+    let posts = requests_to(&mcp, ISSUE_LINK);
+    assert_eq!(posts.len(), 2);
+    assert_eq!(
+        posts[0].json(),
+        json!({"type":{"name":"Relates"},"inwardIssue":{"key":"PROJ-1"},"outwardIssue":{"key":"PROJ-2"}})
+    );
+    assert_eq!(
+        posts[1].json(),
+        json!({"type":{"name":"Blocks"},"inwardIssue":{"key":"PROJ-2"},"outwardIssue":{"key":"PROJ-1"}})
+    );
+}
+
+#[tokio::test]
+async fn link_issues_unknown_relation_lists_phrases_and_posts_nothing() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on("GET", LINK_TYPES, 200, link_types());
+    mcp.fake.on_raw("POST", ISSUE_LINK, 201, "");
+    let err = mcp
+        .call_err(
+            "jira_link_issues",
+            json!({"issue_key": "PROJ-1", "relation": "blokcs", "other_issue_key": "PROJ-2"}),
+        )
+        .await;
+    assert_eq!(err["code"], -32602);
+    assert_eq!(
+        err["message"],
+        r#"relation "blokcs" is not a relation on this Jira site; use one of: "blocks" / "is blocked by" (Blocks), "duplicates" / "is duplicated by" (Duplicate), "relates to" (Relates)"#
+    );
+    let reqs = mcp.fake.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method, "GET");
+    assert_eq!(reqs[0].path, LINK_TYPES);
+
+    let err = mcp
+        .call_err(
+            "jira_link_issues",
+            json!({"issue_key": "PROJ-1", "relation": "Duplicate", "other_issue_key": "PROJ-2"}),
+        )
+        .await;
+    assert_eq!(err["code"], -32602);
+    assert_eq!(
+        err["message"],
+        r#"relation "Duplicate" is not a relation on this Jira site; use one of: "blocks" / "is blocked by" (Blocks), "duplicates" / "is duplicated by" (Duplicate), "relates to" (Relates)"#
+    );
+    assert!(requests_to(&mcp, ISSUE_LINK).is_empty());
+}
+
+#[tokio::test]
+async fn link_issues_ambiguous_relation_needs_link_type() {
+    let mcp = Mcp::start().await;
+    mcp.fake
+        .on("GET", LINK_TYPES, 200, link_types_with_depends());
+    mcp.fake.on_raw("POST", ISSUE_LINK, 201, "");
+    let err = mcp
+        .call_err(
+            "jira_link_issues",
+            json!({"issue_key": "PROJ-1", "relation": "is blocked by", "other_issue_key": "PROJ-2"}),
+        )
+        .await;
+    assert_eq!(err["code"], -32602);
+    assert_eq!(
+        err["message"],
+        r#"relation "is blocked by" is ambiguous on this Jira site: it belongs to link types Blocks, Depends; pass link_type to choose one"#
+    );
+    assert!(requests_to(&mcp, ISSUE_LINK).is_empty());
+
+    let out = mcp
+        .call(
+            "jira_link_issues",
+            json!({"issue_key": "PROJ-1", "relation": "is blocked by", "other_issue_key": "PROJ-2", "link_type": "Depends"}),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({"ok": true, "link_type": "Depends", "statement": "PROJ-1 is blocked by PROJ-2"})
+    );
+    let posts = requests_to(&mcp, ISSUE_LINK);
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].json(), link_body("Depends", "PROJ-2", "PROJ-1"));
+
+    let err = mcp
+        .call_err(
+            "jira_link_issues",
+            json!({"issue_key": "PROJ-1", "relation": "is blocked by", "other_issue_key": "PROJ-2", "link_type": "Nope"}),
+        )
+        .await;
+    assert_eq!(err["code"], -32602);
+    assert_eq!(
+        err["message"],
+        r#"link_type "Nope" is not a link type on this Jira site; available: Blocks, Duplicate, Relates, Depends"#
+    );
+    assert_eq!(requests_to(&mcp, ISSUE_LINK).len(), 1);
+}
+
+#[tokio::test]
+async fn link_issues_invalid_input_fails_before_any_request() {
+    let mcp = Mcp::start().await;
+    let cases = [
+        (
+            json!({"issue_key": " ", "relation": "blocks", "other_issue_key": "PROJ-2"}),
+            "issue_key must not be empty",
+        ),
+        (
+            json!({"issue_key": "PROJ-1", "relation": "  ", "other_issue_key": "PROJ-2"}),
+            "relation must not be empty",
+        ),
+        (
+            json!({"issue_key": "PROJ-1", "relation": "blocks", "other_issue_key": " "}),
+            "other_issue_key must not be empty",
+        ),
+        (
+            json!({"issue_key": "PROJ-1", "relation": "blocks", "other_issue_key": " proj-1 "}),
+            "issue_key and other_issue_key are the same issue (PROJ-1); a link needs two issues",
+        ),
+    ];
+    for (args, message) in cases {
+        let err = mcp.call_err("jira_link_issues", args).await;
+        assert_eq!(err["code"], -32602);
+        assert_eq!(err["message"], message);
+    }
+    assert!(mcp.fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn link_issues_surfaces_jira_404_from_the_post() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on("GET", LINK_TYPES, 200, link_types());
+    mcp.fake.on(
+        "POST",
+        ISSUE_LINK,
+        404,
+        json!({"errorMessages": ["Issue Does Not Exist"]}),
+    );
+    let err = mcp
+        .call_err(
+            "jira_link_issues",
+            json!({"issue_key": "PROJ-1", "relation": "blocks", "other_issue_key": "PROJ-2"}),
+        )
+        .await;
+    assert_eq!(err["code"], -32603);
+    assert_eq!(
+        err["message"],
+        r#"Jira returned 404 Not Found: {"errorMessages":["Issue Does Not Exist"]}"#
+    );
+}
+
+#[tokio::test]
+async fn list_issue_links_states_each_link_from_this_issue() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on(
+        "GET",
+        PROJ1_ISSUE,
+        200,
+        json!({"key": "PROJ-1", "fields": {"issuelinks": [
+            {"id": "20001", "type": {"id": "10000", "name": "Blocks", "inward": "is blocked by", "outward": "blocks"},
+             "outwardIssue": {"id": "1", "key": "PROJ-2", "fields": {"summary": "Ship the importer", "status": {"name": "To Do"}}}},
+            {"id": "20002", "type": {"id": "10000", "name": "Blocks", "inward": "is blocked by", "outward": "blocks"},
+             "inwardIssue": {"id": "2", "key": "PROJ-3", "fields": {"summary": "Design the schema", "status": {"name": "Done"}}}}
+        ]}}),
+    );
+    let out = mcp
+        .call("jira_list_issue_links", json!({"issue_key": "PROJ-1"}))
+        .await;
+    assert_eq!(
+        out,
+        json!({"issue_key": "PROJ-1", "total": 2, "links": [
+            {"link_id": "20001", "link_type": "Blocks", "relation": "blocks",
+             "other_issue": {"key": "PROJ-2", "summary": "Ship the importer", "status": "To Do"},
+             "statement": "PROJ-1 blocks PROJ-2"},
+            {"link_id": "20002", "link_type": "Blocks", "relation": "is blocked by",
+             "other_issue": {"key": "PROJ-3", "summary": "Design the schema", "status": "Done"},
+             "statement": "PROJ-1 is blocked by PROJ-3"}
+        ]})
+    );
+    let req = mcp.fake.only_request();
+    assert_eq!(req.method, "GET");
+    assert_eq!(req.path, PROJ1_ISSUE);
+    assert_eq!(req.query_pairs(), q(&[("fields", "issuelinks")]));
+
+    let mcp = Mcp::start().await;
+    mcp.fake.on(
+        "GET",
+        PROJ1_ISSUE,
+        200,
+        json!({"key": "PROJ-1", "fields": {}}),
+    );
+    let out = mcp
+        .call("jira_list_issue_links", json!({"issue_key": "PROJ-1"}))
+        .await;
+    assert_eq!(out, json!({"issue_key": "PROJ-1", "total": 0, "links": []}));
+
+    let err = mcp
+        .call_err("jira_list_issue_links", json!({"issue_key": " "}))
+        .await;
+    assert_eq!(err["code"], -32602);
+    assert_eq!(err["message"], "issue_key must not be empty");
+}
+
+#[tokio::test]
+async fn link_issues_with_no_usable_link_types_is_upstream_error() {
+    let mcp = Mcp::start().await;
+    mcp.fake
+        .on("GET", LINK_TYPES, 200, json!({"issueLinkTypes": []}));
+    mcp.fake.on_raw("POST", ISSUE_LINK, 201, "");
+    let err = mcp
+        .call_err(
+            "jira_link_issues",
+            json!({"issue_key": "PROJ-1", "relation": "blocks", "other_issue_key": "PROJ-2"}),
+        )
+        .await;
+    assert_eq!(err["code"], -32603);
+    assert_eq!(err["message"], "Jira returned no usable issue link types");
+    let reqs = mcp.fake.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method, "GET");
+    assert_eq!(reqs[0].path, LINK_TYPES);
+}
+
+#[tokio::test]
+async fn list_issue_links_uses_the_key_jira_returns() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on(
+        "GET",
+        "/rest/api/3/issue/proj-1",
+        200,
+        json!({"key": "PROJ-1", "fields": {"issuelinks": [
+            {"id": "20001", "type": {"id": "10000", "name": "Blocks", "inward": "is blocked by", "outward": "blocks"},
+             "outwardIssue": {"id": "1", "key": "PROJ-2", "fields": {"summary": "Ship the importer", "status": {"name": "To Do"}}}}
+        ]}}),
+    );
+    let out = mcp
+        .call("jira_list_issue_links", json!({"issue_key": "proj-1"}))
+        .await;
+    assert_eq!(
+        out,
+        json!({"issue_key": "PROJ-1", "total": 1, "links": [
+            {"link_id": "20001", "link_type": "Blocks", "relation": "blocks",
+             "other_issue": {"key": "PROJ-2", "summary": "Ship the importer", "status": "To Do"},
+             "statement": "PROJ-1 blocks PROJ-2"}
+        ]})
+    );
+    assert_eq!(mcp.fake.only_request().path, "/rest/api/3/issue/proj-1");
+}
+
+#[tokio::test]
+async fn link_issues_trims_padded_keys() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on("GET", LINK_TYPES, 200, link_types());
+    mcp.fake.on_raw("POST", ISSUE_LINK, 201, "");
+    let out = mcp
+        .call(
+            "jira_link_issues",
+            json!({"issue_key": "  PROJ-1 ", "relation": "blocks", "other_issue_key": " PROJ-2  "}),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({"ok": true, "link_type": "Blocks", "statement": "PROJ-1 blocks PROJ-2"})
+    );
+    let posts = requests_to(&mcp, ISSUE_LINK);
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        posts[0].json(),
+        json!({"type":{"name":"Blocks"},"inwardIssue":{"key":"PROJ-1"},"outwardIssue":{"key":"PROJ-2"}})
+    );
+}
+
+#[tokio::test]
+async fn delete_issue_link_deletes_by_id() {
+    let mcp = Mcp::start().await;
+    mcp.fake
+        .on_raw("DELETE", "/rest/api/3/issueLink/20001", 204, "");
+    let out = mcp
+        .call("jira_delete_issue_link", json!({"link_id": "20001"}))
+        .await;
+    assert_eq!(out, json!({"ok": true}));
+    let req = mcp.fake.only_request();
+    assert_eq!(req.method, "DELETE");
+    assert_eq!(req.path, "/rest/api/3/issueLink/20001");
+    assert_eq!(req.query, None);
+
+    let mcp = Mcp::start().await;
+    let err = mcp
+        .call_err("jira_delete_issue_link", json!({"link_id": "  "}))
+        .await;
+    assert_eq!(err["code"], -32602);
+    assert_eq!(err["message"], "link_id must not be empty");
+    assert!(mcp.fake.requests().is_empty());
+
+    let mcp = Mcp::start().await;
+    let err = mcp
+        .call_err("jira_delete_issue_link", json!({"link_id": "20001/../x"}))
+        .await;
+    assert_eq!(err["code"], -32602);
+    assert_eq!(
+        err["message"],
+        r#"link_id must be a numeric id, got "20001/../x""#
+    );
+    assert!(mcp.fake.requests().is_empty());
+}
+
+// ---- dot segments, unknown arguments and scoped relation errors ----
+
+#[tokio::test]
+async fn new_tools_reject_dot_segments_before_any_request() {
+    let mcp = Mcp::start().await;
+    let mut cases: Vec<(&str, Value, String)> = Vec::new();
+    for dot in [".", ".."] {
+        let key_message = r#"issue_key must not be "." or "..""#.to_string();
+        let id_message = format!("comment_id must be a numeric id, got {dot:?}");
+        cases.push((
+            "jira_update_fields",
+            json!({"issue_key": dot, "add_labels": ["x"]}),
+            key_message.clone(),
+        ));
+        cases.push((
+            "jira_list_project_versions",
+            json!({"project_key": dot}),
+            r#"project_key must not be "." or "..""#.to_string(),
+        ));
+        cases.push((
+            "jira_list_issue_links",
+            json!({"issue_key": dot}),
+            key_message.clone(),
+        ));
+        cases.push((
+            "jira_update_comment",
+            json!({"issue_key": dot, "comment_id": "10042", "comment": "x"}),
+            key_message.clone(),
+        ));
+        cases.push((
+            "jira_update_comment",
+            json!({"issue_key": "PROJ-123", "comment_id": dot, "comment": "x"}),
+            id_message.clone(),
+        ));
+        cases.push((
+            "jira_delete_comment",
+            json!({"issue_key": dot, "comment_id": "10042"}),
+            key_message,
+        ));
+        cases.push((
+            "jira_delete_comment",
+            json!({"issue_key": "PROJ-123", "comment_id": dot}),
+            id_message,
+        ));
+        cases.push((
+            "jira_delete_issue_link",
+            json!({"link_id": dot}),
+            format!("link_id must be a numeric id, got {dot:?}"),
+        ));
+    }
+    for (tool, args, message) in cases {
+        let err = mcp.call_err(tool, args).await;
+        assert_eq!(err["code"], -32602, "{tool}");
+        assert_eq!(err["message"], message.as_str(), "{tool}");
+    }
+    assert!(mcp.fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn write_tools_refuse_unknown_and_malformed_arguments() {
+    let mcp = Mcp::start().await;
+    let cases = [
+        (
+            "jira_update_fields",
+            json!({"issue_key": "PROJ-123", "add_labels": ["x"], "labels": ["y"]}),
+            "unknown field `labels`",
+        ),
+        (
+            "jira_update_comment",
+            json!({"issue_key": "PROJ-123", "comment_id": "10042", "comment": "x", "visibility": "public"}),
+            "unknown field `visibility`",
+        ),
+        (
+            "jira_link_issues",
+            json!({"issue_key": "PROJ-1", "relation": "blocks", "other_issue_key": "PROJ-2", "direction": "outward"}),
+            "unknown field `direction`",
+        ),
+        (
+            "jira_delete_issue_link",
+            json!({"link_id": "20001", "force": true}),
+            "unknown field `force`",
+        ),
+        (
+            "jira_update_fields",
+            json!({"issue_key": "PROJ-123", "add_labels": "x"}),
+            "invalid type",
+        ),
+        (
+            "jira_delete_comment",
+            json!({"issue_key": "PROJ-123"}),
+            "missing field `comment_id`",
+        ),
+    ];
+    for (tool, args, detail) in cases {
+        let reply = mcp.call_err(tool, args).await;
+        assert_eq!(reply["isError"], true, "{tool}");
+        let text = reply["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(
+            text.starts_with("failed to deserialize parameters:") && text.contains(detail),
+            "{tool}: {text:?}"
+        );
+    }
+    assert!(mcp.fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn link_issues_wrong_phrase_for_link_type_lists_that_types_phrases() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on("GET", LINK_TYPES, 200, link_types());
+    mcp.fake.on_raw("POST", ISSUE_LINK, 201, "");
+    let err = mcp
+        .call_err(
+            "jira_link_issues",
+            json!({"issue_key": "PROJ-1", "relation": "duplicates", "other_issue_key": "PROJ-2", "link_type": "blocks"}),
+        )
+        .await;
+    assert_eq!(err["code"], -32602);
+    assert_eq!(
+        err["message"],
+        r#"relation "duplicates" is not a relation of link type Blocks on this Jira site; use one of: "blocks" / "is blocked by" (Blocks)"#
+    );
+    let reqs = mcp.fake.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method, "GET");
 }
 
 // ---- jira_get_transitions ----
@@ -2874,4 +4022,142 @@ async fn upload_url_trims_key_and_rejects_blank_key() {
         .await;
     assert_eq!(err["code"], -32602);
     assert_eq!(err["message"], "issue_key and filename must not be empty");
+}
+
+// ---- path encoding: each key is one encoded path segment ----
+
+#[tokio::test]
+async fn update_fields_encodes_issue_key() {
+    let mcp = Mcp::start().await;
+    mcp.fake
+        .on_raw("PUT", "/rest/api/3/issue/PROJ-1%2F%2E%2E%2Fx", 204, "");
+    let out = mcp
+        .call(
+            "jira_update_fields",
+            json!({"issue_key": "PROJ-1/../x", "add_labels": ["qa"]}),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({"ok": true, "issue_key": "PROJ-1/../x", "applied": {"labels_added": ["qa"]}})
+    );
+    let req = mcp.fake.only_request();
+    assert_eq!(req.method, "PUT");
+    assert_eq!(req.path, "/rest/api/3/issue/PROJ-1%2F%2E%2E%2Fx");
+    assert_eq!(req.query, None);
+}
+
+#[tokio::test]
+async fn list_project_versions_encodes_project_key() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on(
+        "GET",
+        "/rest/api/3/project/PROJ%2F%2E%2E%2Fx/versions",
+        200,
+        json!([]),
+    );
+    let out = mcp
+        .call(
+            "jira_list_project_versions",
+            json!({"project_key": "PROJ/../x"}),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({"project_key": "PROJ/../x", "total": 0, "versions": []})
+    );
+    let req = mcp.fake.only_request();
+    assert_eq!(req.method, "GET");
+    assert_eq!(req.path, "/rest/api/3/project/PROJ%2F%2E%2E%2Fx/versions");
+    assert_eq!(req.query, None);
+}
+
+#[tokio::test]
+async fn list_issue_links_encodes_issue_key() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on(
+        "GET",
+        "/rest/api/3/issue/PROJ-1%2F%2E%2E%2Fx",
+        200,
+        json!({"fields": {}}),
+    );
+    let out = mcp
+        .call("jira_list_issue_links", json!({"issue_key": "PROJ-1/../x"}))
+        .await;
+    assert_eq!(
+        out,
+        json!({"issue_key": "PROJ-1/../x", "total": 0, "links": []})
+    );
+    let req = mcp.fake.only_request();
+    assert_eq!(req.method, "GET");
+    assert_eq!(req.path, "/rest/api/3/issue/PROJ-1%2F%2E%2E%2Fx");
+    assert_eq!(req.query_pairs(), q(&[("fields", "issuelinks")]));
+}
+
+#[tokio::test]
+async fn update_comment_encodes_key_and_comment_id() {
+    let mcp = Mcp::start().await;
+    mcp.fake
+        .on_raw("PUT", "/rest/api/3/issue/PROJ-1%2Fx/comment/10042", 204, "");
+    let out = mcp
+        .call(
+            "jira_update_comment",
+            json!({"issue_key": "PROJ-1/x", "comment_id": "10042", "comment": "Fixed text"}),
+        )
+        .await;
+    assert_eq!(out, json!({"ok": true}));
+    let req = mcp.fake.only_request();
+    assert_eq!(req.method, "PUT");
+    assert_eq!(req.path, "/rest/api/3/issue/PROJ-1%2Fx/comment/10042");
+    assert_eq!(req.query, None);
+
+    let before = mcp.fake.requests().len();
+    let err = mcp
+        .call_err(
+            "jira_update_comment",
+            json!({"issue_key": "PROJ-1/x", "comment_id": "10042?notifyUsers=false", "comment": "Fixed text"}),
+        )
+        .await;
+    assert_eq!(err["code"], -32602);
+    assert_eq!(
+        err["message"],
+        r#"comment_id must be a numeric id, got "10042?notifyUsers=false""#
+    );
+    assert_eq!(mcp.fake.requests().len(), before);
+}
+
+#[tokio::test]
+async fn delete_comment_encodes_key_and_comment_id() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on_raw(
+        "DELETE",
+        "/rest/api/3/issue/PROJ-1%2Fx/comment/10042",
+        204,
+        "",
+    );
+    let out = mcp
+        .call(
+            "jira_delete_comment",
+            json!({"issue_key": "PROJ-1/x", "comment_id": "10042"}),
+        )
+        .await;
+    assert_eq!(out, json!({"ok": true}));
+    let req = mcp.fake.only_request();
+    assert_eq!(req.method, "DELETE");
+    assert_eq!(req.path, "/rest/api/3/issue/PROJ-1%2Fx/comment/10042");
+    assert_eq!(req.query, None);
+
+    let before = mcp.fake.requests().len();
+    let err = mcp
+        .call_err(
+            "jira_delete_comment",
+            json!({"issue_key": "PROJ-1/x", "comment_id": "10042?notifyUsers=false"}),
+        )
+        .await;
+    assert_eq!(err["code"], -32602);
+    assert_eq!(
+        err["message"],
+        r#"comment_id must be a numeric id, got "10042?notifyUsers=false""#
+    );
+    assert_eq!(mcp.fake.requests().len(), before);
 }
