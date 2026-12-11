@@ -591,6 +591,106 @@ async fn get_repository_error_status_reports_code_and_body() {
 }
 
 #[tokio::test]
+async fn get_repository_keeps_a_dot_inside_repo_slug() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on(
+        "GET",
+        "/2.0/repositories/ws/my.repo",
+        200,
+        json!({"slug": "my.repo"}),
+    );
+
+    let out = mcp
+        .call("bitbucket_get_repository", json!({"repo_slug": "my.repo"}))
+        .await;
+    assert_eq!(out, json!({"slug": "my.repo"}));
+    assert_eq!(mcp.fake.only_request().path, "/2.0/repositories/ws/my.repo");
+}
+
+#[tokio::test]
+async fn bitbucket_path_arguments_reject_dot_segments_before_any_request() {
+    let mcp = Mcp::start().await;
+    let slug = "repo_slug must not be \".\" or \"..\"";
+    let workspace = "workspace must not be \".\" or \"..\"";
+    let pipeline = "pipeline must not be \".\" or \"..\"";
+    let step = "step_uuid must not be \".\" or \"..\"";
+    let commit = "commit must not be \".\" or \"..\"";
+    for dot in [".", ".."] {
+        let rows: Vec<(&str, Value, &str)> = vec![
+            ("bitbucket_get_repository", json!({"repo_slug": dot}), slug),
+            ("bitbucket_list_branches", json!({"repo_slug": dot}), slug),
+            (
+                "bitbucket_get_pull_request",
+                json!({"repo_slug": dot, "pull_request_id": 7}),
+                slug,
+            ),
+            (
+                "bitbucket_get_file",
+                json!({"repo_slug": dot, "commit": "main", "path": "a.txt"}),
+                slug,
+            ),
+            ("bitbucket_list_pipelines", json!({"repo_slug": dot}), slug),
+            (
+                "bitbucket_create_pull_request",
+                json!({
+                    "repo_slug": dot,
+                    "title": "T",
+                    "source_branch": "feature/x",
+                    "destination_branch": "master"
+                }),
+                slug,
+            ),
+            (
+                "bitbucket_delete_pipeline_variable",
+                json!({"repo_slug": dot, "variable": "LOG"}),
+                slug,
+            ),
+            (
+                "bitbucket_list_repositories",
+                json!({"workspace": dot}),
+                workspace,
+            ),
+            (
+                "bitbucket_get_repository",
+                json!({"workspace": dot, "repo_slug": "r"}),
+                workspace,
+            ),
+            (
+                "bitbucket_get_pipeline",
+                json!({"repo_slug": "r", "pipeline": dot}),
+                pipeline,
+            ),
+            (
+                "bitbucket_list_pipeline_steps",
+                json!({"repo_slug": "r", "pipeline": dot}),
+                pipeline,
+            ),
+            (
+                "bitbucket_stop_pipeline",
+                json!({"repo_slug": "r", "pipeline": dot}),
+                pipeline,
+            ),
+            (
+                "bitbucket_get_pipeline_step_log",
+                json!({"repo_slug": "r", "pipeline": "142", "step_uuid": dot}),
+                step,
+            ),
+            (
+                "bitbucket_get_commit",
+                json!({"repo_slug": "r", "commit": dot}),
+                commit,
+            ),
+        ];
+        for (tool, args, message) in rows {
+            let err = mcp.call_err(tool, args).await;
+            assert_eq!(err["code"], -32602, "{tool}");
+            assert_eq!(err["message"], message, "{tool}");
+        }
+    }
+    assert!(mcp.fake.requests().is_empty());
+}
+
+#[tokio::test]
 async fn get_repository_blank_slug_is_rejected_before_any_request() {
     let mcp = Mcp::start().await;
     let err = mcp
@@ -1506,14 +1606,14 @@ async fn get_file_rejects_dot_segments_and_blank_inputs_before_any_request() {
             json!({"repo_slug": "r", "commit": ".", "path": "a.txt"}),
         )
         .await;
-    assert_input_error(&dot, "commit must not be . or ..");
+    assert_input_error(&dot, "commit must not be \".\" or \"..\"");
     let dotdot = mcp
         .call_err(
             "bitbucket_get_file",
             json!({"repo_slug": "r", "commit": "..", "path": "a.txt"}),
         )
         .await;
-    assert_input_error(&dotdot, "commit must not be . or ..");
+    assert_input_error(&dotdot, "commit must not be \".\" or \"..\"");
     let blank_commit = mcp
         .call_err(
             "bitbucket_get_file",
@@ -1527,7 +1627,7 @@ async fn get_file_rejects_dot_segments_and_blank_inputs_before_any_request() {
             json!({"repo_slug": "r", "commit": "main", "path": "a/../b"}),
         )
         .await;
-    assert_input_error(&dot_path, "path segment must not be . or ..");
+    assert_input_error(&dot_path, "path segment must not be \".\" or \"..\"");
     let blank_path = mcp
         .call_err(
             "bitbucket_get_file",
@@ -1658,7 +1758,7 @@ async fn get_commit_passes_json_through_and_rejects_dot() {
             json!({"repo_slug": "r", "commit": ".."}),
         )
         .await;
-    assert_input_error(&err, "commit must not be . or ..");
+    assert_input_error(&err, "commit must not be \".\" or \"..\"");
     assert_eq!(
         trail(&mcp),
         vec!["GET /2.0/repositories/ws/r/commit/abc123"]

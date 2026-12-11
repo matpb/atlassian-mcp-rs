@@ -28,7 +28,7 @@ async fn missing_credentials_give_32600_with_reason() {
     let jira = mcp
         .rpc_without_creds(
             "tools/call",
-            json!({"name": "jira_get_issue", "arguments": {"issue_key": "SWS-1"}}),
+            json!({"name": "jira_get_issue", "arguments": {"issue_key": "PROJ-1"}}),
         )
         .await;
     assert_eq!(jira["error"]["code"], -32600);
@@ -56,31 +56,31 @@ async fn jira_get_issue_hits_rest_v3_with_basic_auth() {
     let mcp = Mcp::start().await;
     mcp.fake.on(
         "GET",
-        "/rest/api/3/issue/SWS-1",
+        "/rest/api/3/issue/PROJ-1",
         200,
         json!({
-            "key": "SWS-1",
+            "key": "PROJ-1",
             "fields": {"summary": "Fix login", "status": {"name": "In Progress"}}
         }),
     );
     mcp.fake.on(
         "GET",
-        "/rest/api/3/issue/SWS-1/comment",
+        "/rest/api/3/issue/PROJ-1/comment",
         200,
         json!({"total": 0, "comments": []}),
     );
 
     let out = mcp
-        .call("jira_get_issue", json!({"issue_key": "SWS-1"}))
+        .call("jira_get_issue", json!({"issue_key": "PROJ-1"}))
         .await;
-    assert_eq!(out["key"], "SWS-1");
+    assert_eq!(out["key"], "PROJ-1");
     assert_eq!(out["summary"], "Fix login");
 
     let issue = mcp
         .fake
         .requests()
         .into_iter()
-        .find(|r| r.path == "/rest/api/3/issue/SWS-1")
+        .find(|r| r.path == "/rest/api/3/issue/PROJ-1")
         .expect("issue request recorded");
     let basic = base64::engine::general_purpose::STANDARD.encode("tester@example.com:test-token");
     let auth = issue
@@ -97,12 +97,12 @@ async fn jira_error_status_surfaces_in_error_message() {
     let mcp = Mcp::start().await;
     mcp.fake.on(
         "GET",
-        "/rest/api/3/issue/SWS-1",
+        "/rest/api/3/issue/PROJ-1",
         404,
         json!({"errorMessages": ["Issue does not exist"]}),
     );
     let err = mcp
-        .call_err("jira_get_issue", json!({"issue_key": "SWS-1"}))
+        .call_err("jira_get_issue", json!({"issue_key": "PROJ-1"}))
         .await;
     assert_eq!(err["code"], -32603);
     assert_eq!(
@@ -206,7 +206,7 @@ async fn input_errors_are_32602_and_upstream_errors_are_32603_across_products() 
 
     mcp.fake.on(
         "GET",
-        "/rest/api/3/issue/SWS-1",
+        "/rest/api/3/issue/PROJ-1",
         500,
         json!({"errorMessages": ["boom"]}),
     );
@@ -224,7 +224,7 @@ async fn input_errors_are_32602_and_upstream_errors_are_32603_across_products() 
     );
 
     let jira = mcp
-        .call_err("jira_get_issue", json!({"issue_key": "SWS-1"}))
+        .call_err("jira_get_issue", json!({"issue_key": "PROJ-1"}))
         .await;
     assert_eq!(jira["code"], -32603);
     assert_eq!(

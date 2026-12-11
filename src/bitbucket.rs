@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use crate::credentials::BitbucketCredentials;
 use crate::error::{ClientError, ClientResult, check_range};
+use crate::path;
 use crate::transport::{self, Http};
 
 #[derive(Clone)]
@@ -33,13 +34,9 @@ impl BitbucketClient {
     }
 
     fn repo_root(&self, workspace: &str, repo_slug: &str) -> ClientResult<String> {
-        let repo = require_non_empty(repo_slug, "repo_slug")?;
-        Ok(format!(
-            "{}/repositories/{}/{}",
-            self.api_root,
-            encode_path_segment(workspace),
-            encode_path_segment(&repo)
-        ))
+        let repo = path::segment_keep_dot("repo_slug", repo_slug)?;
+        let workspace = path::segment_keep_dot("workspace", workspace)?;
+        Ok(format!("{}/repositories/{workspace}/{repo}", self.api_root))
     }
 
     // --- Repositories ---
@@ -51,8 +48,8 @@ impl BitbucketClient {
         page: Option<u32>,
         role: Option<&str>,
     ) -> ClientResult<Value> {
-        let ws = self.workspace(workspace_override);
-        let url = format!("{}/repositories/{}", self.api_root, encode_path_segment(ws));
+        let ws = path::segment_keep_dot("workspace", self.workspace(workspace_override))?;
+        let url = format!("{}/repositories/{}", self.api_root, ws);
         let mut req = self
             .http
             .get(&url)
@@ -555,8 +552,8 @@ impl BitbucketClient {
         let base = self.repo_root(self.workspace(workspace_override), repo_slug)?;
         let url = format!(
             "{base}/src/{}/{}",
-            commit_path_segment(commit)?,
-            encode_file_path(path)?
+            path::segment_keep_dot("commit", commit)?,
+            path::file_path(path)?
         );
         Ok(self
             .http
@@ -591,8 +588,8 @@ impl BitbucketClient {
         let base = self.repo_root(self.workspace(workspace_override), repo_slug)?;
         let url = format!(
             "{base}/filehistory/{}/{}",
-            commit_path_segment(commit)?,
-            encode_file_path(path)?
+            path::segment_keep_dot("commit", commit)?,
+            path::file_path(path)?
         );
         let req = Self::paged(self.authed(self.http.get(url)), pagelen, None)?;
         Ok(query_nonblank(req, "page", page))
@@ -641,7 +638,7 @@ impl BitbucketClient {
         let rev = revision.map(str::trim).filter(|s| !s.is_empty());
         let has_range = include.iter().chain(exclude).any(|v| !v.trim().is_empty());
         let url = match (rev, has_range) {
-            (Some(rev), _) => format!("{base}/commits/{}", commit_path_segment(rev)?),
+            (Some(rev), _) => format!("{base}/commits/{}", path::segment_keep_dot("commit", rev)?),
             (None, false) => format!("{base}/commits/HEAD"),
             (None, true) => format!("{base}/commits"),
         };
@@ -662,7 +659,7 @@ impl BitbucketClient {
         repo_slug: &str,
         commit: &str,
     ) -> ClientResult<Value> {
-        let commit = commit_path_segment(commit)?;
+        let commit = path::segment_keep_dot("commit", commit)?;
         let base = self.repo_root(self.workspace(workspace_override), repo_slug)?;
         let url = format!("{base}/commit/{commit}");
         let req = self
@@ -833,12 +830,8 @@ impl BitbucketClient {
         pagelen: Option<u32>,
         page: Option<u32>,
     ) -> ClientResult<Value> {
-        let ws = self.workspace(workspace_override);
-        let url = format!(
-            "{}/workspaces/{}/members",
-            self.api_root,
-            encode_path_segment(ws)
-        );
+        let ws = path::segment_keep_dot("workspace", self.workspace(workspace_override))?;
+        let url = format!("{}/workspaces/{}/members", self.api_root, ws);
         let mut req = self
             .http
             .get(&url)
@@ -931,9 +924,9 @@ impl BitbucketClient {
         pipeline: &str,
         raw: bool,
     ) -> ClientResult<Value> {
-        let pipeline = require_non_empty(pipeline, "pipeline")?;
+        let pipeline = path::segment_keep_dot("pipeline", pipeline)?;
         let base = self.repo_root(self.workspace(workspace_override), repo_slug)?;
-        let url = format!("{base}/pipelines/{}", encode_path_segment(&pipeline));
+        let url = format!("{base}/pipelines/{pipeline}");
         let value = self
             .send_json_request(self.authed(self.http.get(url)))
             .await?;
@@ -951,9 +944,10 @@ impl BitbucketClient {
         pipeline: &str,
         raw: bool,
     ) -> ClientResult<Value> {
-        let pipeline = require_non_empty(pipeline, "pipeline")?;
+        let pipeline = path::checked("pipeline", pipeline)?;
         let base = self.repo_root(self.workspace(workspace_override), repo_slug)?;
-        let url = format!("{base}/pipelines/{}/steps", encode_path_segment(&pipeline));
+        let segment = path::segment_keep_dot("pipeline", pipeline)?;
+        let url = format!("{base}/pipelines/{segment}/steps");
         let req = Self::paged(self.authed(self.http.get(url)), Some(100), None)?;
         let value = self.send_json_request(req).await?;
         if raw {
@@ -975,13 +969,12 @@ impl BitbucketClient {
         step_uuid: &str,
         tail_chars: Option<usize>,
     ) -> ClientResult<Value> {
-        let pipeline = require_non_empty(pipeline, "pipeline")?;
-        let step_uuid = require_non_empty(step_uuid, "step_uuid")?;
+        let pipeline = path::segment_keep_dot("pipeline", pipeline)?;
+        let step_uuid = path::checked("step_uuid", step_uuid)?;
         let base = self.repo_root(self.workspace(workspace_override), repo_slug)?;
         let url = format!(
-            "{base}/pipelines/{}/steps/{}/log",
-            encode_path_segment(&pipeline),
-            encode_path_segment(&step_uuid)
+            "{base}/pipelines/{pipeline}/steps/{}/log",
+            path::segment_keep_dot("step_uuid", step_uuid)?
         );
         let req = self
             .http
@@ -1067,12 +1060,9 @@ impl BitbucketClient {
         repo_slug: &str,
         pipeline: &str,
     ) -> ClientResult<Value> {
-        let pipeline = require_non_empty(pipeline, "pipeline")?;
+        let pipeline = path::segment_keep_dot("pipeline", pipeline)?;
         let base = self.repo_root(self.workspace(workspace_override), repo_slug)?;
-        let url = format!(
-            "{base}/pipelines/{}/stopPipeline",
-            encode_path_segment(&pipeline)
-        );
+        let url = format!("{base}/pipelines/{pipeline}/stopPipeline");
         self.send_json_request_allow_empty(self.authed(self.http.post(url)))
             .await
     }
@@ -1233,7 +1223,7 @@ impl BitbucketClient {
                     .await?;
                 Ok(format!(
                     "{base}/deployments_config/environments/{}/variables",
-                    encode_path_segment(&uuid)
+                    path::segment_keep_dot("uuid", &uuid)?
                 ))
             }
         }
@@ -1401,7 +1391,7 @@ impl BitbucketClient {
         let req = self
             .authed(
                 self.http
-                    .put(format!("{root}/{}", encode_path_segment(&uuid))),
+                    .put(format!("{root}/{}", path::segment_keep_dot("uuid", &uuid)?)),
             )
             .header("Content-Type", "application/json")
             .json(&Value::Object(body));
@@ -1427,7 +1417,7 @@ impl BitbucketClient {
             .to_string();
         let req = self.authed(
             self.http
-                .delete(format!("{root}/{}", encode_path_segment(&uuid))),
+                .delete(format!("{root}/{}", path::segment_keep_dot("uuid", &uuid)?)),
         );
         self.send_json_request_allow_empty(req).await?;
         Ok(json!({
@@ -1558,51 +1548,6 @@ fn require_non_empty(s: &str, name: &str) -> ClientResult<String> {
     }
 }
 
-/// Percent-encode path segments for Bitbucket workspace and repo slugs.
-fn encode_path_segment(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(b as char),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
-/// Percent-encode a repository file path per segment, keeping the `/` separators.
-fn encode_file_path(path: &str) -> ClientResult<String> {
-    let trimmed = path.trim().trim_matches('/');
-    if trimmed.is_empty() {
-        return Err(ClientError::invalid("path must not be empty"));
-    }
-    let mut segments = Vec::new();
-    for segment in trimmed.split('/') {
-        if segment.is_empty() {
-            return Err(ClientError::invalid("path must not contain empty segments"));
-        }
-        reject_dot_segment(segment, "path segment")?;
-        segments.push(encode_path_segment(segment));
-    }
-    Ok(segments.join("/"))
-}
-
-/// Trim and percent-encode a commit, tag or branch for use as one path segment.
-fn commit_path_segment(commit: &str) -> ClientResult<String> {
-    let commit = require_non_empty(commit, "commit")?;
-    reject_dot_segment(&commit, "commit")?;
-    Ok(encode_path_segment(&commit))
-}
-
-/// Rejects `.` and `..`, which URL parsing would resolve out of the endpoint path.
-fn reject_dot_segment(segment: &str, name: &str) -> ClientResult<()> {
-    if segment == "." || segment == ".." {
-        Err(ClientError::invalid(format!("{name} must not be . or ..")))
-    } else {
-        Ok(())
-    }
-}
-
 /// Add `key=value` to the query when `value` is present and not blank.
 fn query_nonblank(
     req: reqwest::RequestBuilder,
@@ -1618,17 +1563,6 @@ fn query_nonblank(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn encode_allows_slug_chars() {
-        assert_eq!(encode_path_segment("my-workspace"), "my-workspace");
-        assert_eq!(encode_path_segment("my.repo"), "my.repo");
-    }
-
-    #[test]
-    fn encode_escapes_slash() {
-        assert_eq!(encode_path_segment("a/b"), "a%2Fb");
-    }
 
     #[test]
     fn pipeline_summary_builds_web_url() {
@@ -1702,42 +1636,6 @@ mod tests {
     }
 
     #[test]
-    fn encode_file_path_keeps_slashes_and_escapes_segments() {
-        assert_eq!(
-            encode_file_path("app/Info.plist"),
-            Ok("app/Info.plist".to_string())
-        );
-        assert_eq!(
-            encode_file_path("/docs/my file#1.md"),
-            Ok("docs/my%20file%231.md".to_string())
-        );
-    }
-
-    #[test]
-    fn encode_file_path_rejects_empty_segments() {
-        assert_eq!(
-            encode_file_path("a//b"),
-            Err(ClientError::invalid("path must not contain empty segments"))
-        );
-        assert_eq!(
-            encode_file_path("  "),
-            Err(ClientError::invalid("path must not be empty"))
-        );
-    }
-
-    #[test]
-    fn encode_file_path_rejects_dot_segments() {
-        assert_eq!(
-            encode_file_path("a/../b"),
-            Err(ClientError::invalid("path segment must not be . or .."))
-        );
-        assert_eq!(
-            encode_file_path("./a"),
-            Err(ClientError::invalid("path segment must not be . or .."))
-        );
-    }
-
-    #[test]
     fn get_file_request_builds_url() {
         let req = test_client()
             .get_file_request(None, "r", "3.1.0", "app/Info.plist")
@@ -1756,7 +1654,10 @@ mod tests {
         let err = test_client()
             .get_file_request(None, "r", "..", "a.txt")
             .unwrap_err();
-        assert_eq!(err, ClientError::invalid("commit must not be . or .."));
+        assert_eq!(
+            err,
+            ClientError::invalid("commit must not be \".\" or \"..\"")
+        );
     }
 
     #[test]

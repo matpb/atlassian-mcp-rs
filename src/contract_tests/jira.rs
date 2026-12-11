@@ -11,12 +11,11 @@ use tokio::net::TcpListener;
 
 use super::harness::{Answer, Mcp, Recorded};
 
-const ISSUE: &str = "/rest/api/3/issue/SWS-1";
-const ISSUE_COMMENTS: &str = "/rest/api/3/issue/SWS-1/comment";
+const ISSUE: &str = "/rest/api/3/issue/PROJ-1";
+const ISSUE_COMMENTS: &str = "/rest/api/3/issue/PROJ-1/comment";
 const SEARCH_JQL: &str = "/rest/api/3/search/jql";
 const PROJ_ISSUE: &str = "/rest/api/3/issue/PROJ-123";
 const PROJ_VERSIONS: &str = "/rest/api/3/project/PROJ/versions";
-const PROJ1_ISSUE: &str = "/rest/api/3/issue/PROJ-1";
 const PROJ_COMMENT: &str = "/rest/api/3/issue/PROJ-123/comment/10042";
 const LINK_TYPES: &str = "/rest/api/3/issueLinkType";
 const ISSUE_LINK: &str = "/rest/api/3/issueLink";
@@ -82,7 +81,7 @@ fn raw_issue(key: &str, summary: &str) -> Value {
             "updated": "2026-11-01T10:00:00.000+0000",
             "priority": {"name": "Medium", "id": "3"},
             "labels": ["backend"],
-            "project": {"key": "SWS"},
+            "project": {"key": "PROJ"},
             "status": {
                 "self": "https://example.invalid/rest/api/3/status/10000",
                 "name": "To Do",
@@ -232,7 +231,7 @@ async fn get_issue_slims_realistic_issue_and_drops_noise() {
         200,
         json!({
             "id": "10000",
-            "key": "SWS-1",
+            "key": "PROJ-1",
             "self": "https://example.invalid/rest/api/3/issue/10000",
             "fields": {
                 "summary": "Fix login",
@@ -282,12 +281,12 @@ async fn get_issue_slims_realistic_issue_and_drops_noise() {
     );
 
     let out = mcp
-        .call("jira_get_issue", json!({"issue_key": "SWS-1"}))
+        .call("jira_get_issue", json!({"issue_key": "PROJ-1"}))
         .await;
     assert_eq!(
         out,
         json!({
-            "key": "SWS-1",
+            "key": "PROJ-1",
             "summary": "Fix login",
             "description": "Login fails.\nRetry with @Test User later.",
             "status": {"name": "In Progress", "id": "3", "statusCategory": {"key": "indeterminate", "name": "In Progress"}},
@@ -307,7 +306,8 @@ async fn get_issue_slims_realistic_issue_and_drops_noise() {
                     "author": {"displayName": "Test User", "emailAddress": "test.user@example.invalid"},
                     "created": "2026-11-02T10:00:00.000+0000",
                     "updated": "2026-11-02T10:05:00.000+0000",
-                    "body": "Looks good"
+                    "body": "Looks good",
+                    "visibility": {"type": "role", "value": "Developers"}
                 }]
             }
         })
@@ -327,7 +327,7 @@ async fn get_issue_include_adf_adds_raw_documents() {
         "GET",
         ISSUE,
         200,
-        json!({"key": "SWS-1", "fields": {"summary": "s", "description": description_doc(), "status": null}}),
+        json!({"key": "PROJ-1", "fields": {"summary": "s", "description": description_doc(), "status": null}}),
     );
     mcp.fake.on(
         "GET",
@@ -339,7 +339,7 @@ async fn get_issue_include_adf_adds_raw_documents() {
     let out = mcp
         .call(
             "jira_get_issue",
-            json!({"issue_key": "SWS-1", "include_adf": true}),
+            json!({"issue_key": "PROJ-1", "include_adf": true}),
         )
         .await;
     assert_eq!(out["description_adf"], description_doc());
@@ -360,7 +360,7 @@ async fn get_issue_default_output_has_no_adf_keys() {
         "GET",
         ISSUE,
         200,
-        json!({"key": "SWS-1", "fields": {"summary": "s", "description": description_doc()}}),
+        json!({"key": "PROJ-1", "fields": {"summary": "s", "description": description_doc()}}),
     );
     mcp.fake.on(
         "GET",
@@ -370,7 +370,7 @@ async fn get_issue_default_output_has_no_adf_keys() {
     );
 
     let out = mcp
-        .call("jira_get_issue", json!({"issue_key": "SWS-1"}))
+        .call("jira_get_issue", json!({"issue_key": "PROJ-1"}))
         .await;
     assert!(out.get("description_adf").is_none());
     assert_eq!(out["comments"], json!({"total": 0, "comments": []}));
@@ -383,7 +383,7 @@ async fn get_issue_stops_paging_once_comment_total_is_reached() {
         "GET",
         ISSUE,
         200,
-        json!({"key": "SWS-1", "fields": {"summary": "s"}}),
+        json!({"key": "PROJ-1", "fields": {"summary": "s"}}),
     );
     mcp.fake.on(
         "GET",
@@ -396,10 +396,40 @@ async fn get_issue_stops_paging_once_comment_total_is_reached() {
     );
 
     let out = mcp
-        .call("jira_get_issue", json!({"issue_key": "SWS-1"}))
+        .call("jira_get_issue", json!({"issue_key": "PROJ-1"}))
         .await;
     assert_eq!(out["comments"]["total"], 2);
     assert_eq!(requests_to(&mcp, ISSUE_COMMENTS).len(), 1);
+}
+
+#[tokio::test]
+async fn get_issue_returns_comment_visibility_when_restricted() {
+    let mcp = Mcp::start().await;
+    mcp.fake.on(
+        "GET",
+        ISSUE,
+        200,
+        json!({"key": "PROJ-1", "fields": {"summary": "s"}}),
+    );
+    mcp.fake.on(
+        "GET",
+        ISSUE_COMMENTS,
+        200,
+        json!({"total": 2, "comments": [
+            {"id": "1", "body": comment_doc(), "visibility": {"type": "role", "value": "Member", "identifier": "10009"}},
+            {"id": "2", "body": comment_doc()}
+        ]}),
+    );
+
+    let out = mcp
+        .call("jira_get_issue", json!({"issue_key": "PROJ-1"}))
+        .await;
+    let comments = out["comments"]["comments"].as_array().unwrap();
+    assert_eq!(
+        comments[0]["visibility"],
+        json!({"type": "role", "value": "Member"})
+    );
+    assert!(comments[1].get("visibility").is_none());
 }
 
 #[tokio::test]
@@ -420,10 +450,10 @@ async fn get_issue_without_fields_object_is_an_error() {
         "GET",
         ISSUE,
         200,
-        json!({"key": "SWS-1", "errorMessages": []}),
+        json!({"key": "PROJ-1", "errorMessages": []}),
     );
     let err = mcp
-        .call_err("jira_get_issue", json!({"issue_key": "SWS-1"}))
+        .call_err("jira_get_issue", json!({"issue_key": "PROJ-1"}))
         .await;
     assert_eq!(err["code"], -32603);
     assert_eq!(err["message"], "Jira issue response missing fields");
@@ -442,7 +472,7 @@ async fn add_comment_plain_text_becomes_adf_paragraphs() {
     let out = mcp
         .call(
             "jira_add_comment",
-            json!({"issue_key": "SWS-1", "comment": "First line\n\nLast line"}),
+            json!({"issue_key": "PROJ-1", "comment": "First line\n\nLast line"}),
         )
         .await;
     assert_eq!(out, created);
@@ -470,7 +500,7 @@ async fn add_comment_adf_format_posts_document_unchanged() {
 
     mcp.call(
         "jira_add_comment",
-        json!({"issue_key": "SWS-1", "comment": adf, "content_format": "ADF"}),
+        json!({"issue_key": "PROJ-1", "comment": adf, "content_format": "ADF"}),
     )
     .await;
     assert_eq!(
@@ -485,7 +515,7 @@ async fn add_comment_bad_format_or_blank_text_fails_before_request() {
     let bad_format = mcp
         .call_err(
             "jira_add_comment",
-            json!({"issue_key": "SWS-1", "comment": "hi", "content_format": "xml"}),
+            json!({"issue_key": "PROJ-1", "comment": "hi", "content_format": "xml"}),
         )
         .await;
     assert_eq!(bad_format["code"], -32602);
@@ -497,7 +527,7 @@ async fn add_comment_bad_format_or_blank_text_fails_before_request() {
     let blank = mcp
         .call_err(
             "jira_add_comment",
-            json!({"issue_key": "SWS-1", "comment": "   "}),
+            json!({"issue_key": "PROJ-1", "comment": "   "}),
         )
         .await;
     assert_eq!(blank["code"], -32602);
@@ -517,7 +547,7 @@ async fn add_comment_large_plain_text_keeps_every_line() {
 
     mcp.call(
         "jira_add_comment",
-        json!({"issue_key": "SWS-1", "comment": lines.join("\n")}),
+        json!({"issue_key": "PROJ-1", "comment": lines.join("\n")}),
     )
     .await;
     let body = mcp.fake.only_request().json();
@@ -537,7 +567,7 @@ async fn update_description_puts_adf_and_returns_ok_on_204() {
     let out = mcp
         .call(
             "jira_update_description",
-            json!({"issue_key": "SWS-1", "description": "Line one\n\nLine two"}),
+            json!({"issue_key": "PROJ-1", "description": "Line one\n\nLine two"}),
         )
         .await;
     assert_eq!(out, json!({"ok": true}));
@@ -562,7 +592,7 @@ async fn update_description_rejects_non_doc_adf_before_request() {
         .call_err(
             "jira_update_description",
             json!({
-                "issue_key": "SWS-1",
+                "issue_key": "PROJ-1",
                 "description": r#"{"type":"paragraph","version":1}"#,
                 "content_format": "adf"
             }),
@@ -586,7 +616,7 @@ async fn update_summary_trims_and_puts_fields_summary() {
     let out = mcp
         .call(
             "jira_update_summary",
-            json!({"issue_key": "SWS-1", "summary": "  New title  "}),
+            json!({"issue_key": "PROJ-1", "summary": "  New title  "}),
         )
         .await;
     assert_eq!(out, json!({"ok": true}));
@@ -604,7 +634,7 @@ async fn update_summary_returns_jira_body_when_one_is_sent() {
     let out = mcp
         .call(
             "jira_update_summary",
-            json!({"issue_key": "SWS-1", "summary": "New title"}),
+            json!({"issue_key": "PROJ-1", "summary": "New title"}),
         )
         .await;
     assert_eq!(out, json!({"id": "10000"}));
@@ -616,7 +646,7 @@ async fn update_summary_blank_is_error_before_request() {
     let err = mcp
         .call_err(
             "jira_update_summary",
-            json!({"issue_key": "SWS-1", "summary": "  "}),
+            json!({"issue_key": "PROJ-1", "summary": "  "}),
         )
         .await;
     assert_eq!(err["code"], -32602);
@@ -629,7 +659,7 @@ async fn update_summary_blank_is_error_before_request() {
 #[tokio::test]
 async fn create_issue_posts_fields_and_returns_jira_response() {
     let mcp = Mcp::start().await;
-    let created = json!({"id": "10001", "key": "SWS-2", "self": "https://example.invalid/rest/api/3/issue/10001"});
+    let created = json!({"id": "10001", "key": "PROJ-2", "self": "https://example.invalid/rest/api/3/issue/10001"});
     mcp.fake
         .on("POST", "/rest/api/3/issue", 201, created.clone());
 
@@ -637,7 +667,7 @@ async fn create_issue_posts_fields_and_returns_jira_response() {
         .call(
             "jira_create_issue",
             json!({
-                "project_key": "SWS",
+                "project_key": "PROJ",
                 "issue_type": "Task",
                 "summary": "  Fix login  ",
                 "description": "Steps",
@@ -648,7 +678,7 @@ async fn create_issue_posts_fields_and_returns_jira_response() {
     assert_eq!(
         mcp.fake.only_request().json(),
         json!({"fields": {
-            "project": {"key": "SWS"},
+            "project": {"key": "PROJ"},
             "issuetype": {"name": "Task"},
             "summary": "Fix login",
             "description": {"type": "doc", "version": 1, "content": [
@@ -662,11 +692,11 @@ async fn create_issue_posts_fields_and_returns_jira_response() {
 async fn create_issue_blank_description_is_omitted() {
     let mcp = Mcp::start().await;
     mcp.fake
-        .on("POST", "/rest/api/3/issue", 201, json!({"key": "SWS-2"}));
+        .on("POST", "/rest/api/3/issue", 201, json!({"key": "PROJ-2"}));
 
     mcp.call(
         "jira_create_issue",
-        json!({"project_key": "SWS", "issue_type": "Task", "summary": "Fix", "description": "   "}),
+        json!({"project_key": "PROJ", "issue_type": "Task", "summary": "Fix", "description": "   "}),
     )
     .await;
     let fields = mcp.fake.only_request().json()["fields"].clone();
@@ -683,11 +713,11 @@ async fn create_issue_blank_required_fields_fail_before_request() {
             "project_key must not be empty",
         ),
         (
-            json!({"project_key": "SWS", "issue_type": " ", "summary": "s"}),
+            json!({"project_key": "PROJ", "issue_type": " ", "summary": "s"}),
             "issue_type must not be empty",
         ),
         (
-            json!({"project_key": "SWS", "issue_type": "Task", "summary": " "}),
+            json!({"project_key": "PROJ", "issue_type": "Task", "summary": " "}),
             "summary must not be empty",
         ),
     ];
@@ -1095,6 +1125,31 @@ async fn update_comment_puts_adf_body_and_returns_slim_comment() {
     assert_eq!(req.query, None);
     assert_eq!(
         req.json(),
+        json!({"body": {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Fixed text"}]}]}})
+    );
+}
+
+#[tokio::test]
+async fn update_comment_returns_visibility_of_a_restricted_comment() {
+    let mcp = Mcp::start().await;
+    let mut reply = comment_reply();
+    reply["visibility"] = json!({"type": "role", "value": "Member", "identifier": "10009"});
+    mcp.fake.on("PUT", PROJ_COMMENT, 200, reply);
+
+    let out = mcp
+        .call(
+            "jira_update_comment",
+            json!({"issue_key": "PROJ-123", "comment_id": "10042", "comment": "Fixed text"}),
+        )
+        .await;
+    assert_eq!(out["id"], "10042");
+    assert_eq!(out["body"], "Fixed text");
+    assert_eq!(
+        out["visibility"],
+        json!({"type": "role", "value": "Member"})
+    );
+    assert_eq!(
+        mcp.fake.only_request().json(),
         json!({"body": {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Fixed text"}]}]}})
     );
 }
@@ -1565,7 +1620,7 @@ async fn list_issue_links_states_each_link_from_this_issue() {
     let mcp = Mcp::start().await;
     mcp.fake.on(
         "GET",
-        PROJ1_ISSUE,
+        ISSUE,
         200,
         json!({"key": "PROJ-1", "fields": {"issuelinks": [
             {"id": "20001", "type": {"id": "10000", "name": "Blocks", "inward": "is blocked by", "outward": "blocks"},
@@ -1590,16 +1645,12 @@ async fn list_issue_links_states_each_link_from_this_issue() {
     );
     let req = mcp.fake.only_request();
     assert_eq!(req.method, "GET");
-    assert_eq!(req.path, PROJ1_ISSUE);
+    assert_eq!(req.path, ISSUE);
     assert_eq!(req.query_pairs(), q(&[("fields", "issuelinks")]));
 
     let mcp = Mcp::start().await;
-    mcp.fake.on(
-        "GET",
-        PROJ1_ISSUE,
-        200,
-        json!({"key": "PROJ-1", "fields": {}}),
-    );
+    mcp.fake
+        .on("GET", ISSUE, 200, json!({"key": "PROJ-1", "fields": {}}));
     let out = mcp
         .call("jira_list_issue_links", json!({"issue_key": "PROJ-1"}))
         .await;
@@ -1718,12 +1769,72 @@ async fn delete_issue_link_deletes_by_id() {
 // ---- dot segments, unknown arguments and scoped relation errors ----
 
 #[tokio::test]
-async fn new_tools_reject_dot_segments_before_any_request() {
+async fn every_jira_path_argument_rejects_dot_segments_before_any_request() {
     let mcp = Mcp::start().await;
     let mut cases: Vec<(&str, Value, String)> = Vec::new();
     for dot in [".", ".."] {
         let key_message = r#"issue_key must not be "." or "..""#.to_string();
         let id_message = format!("comment_id must be a numeric id, got {dot:?}");
+        cases.push((
+            "jira_get_issue",
+            json!({"issue_key": dot}),
+            key_message.clone(),
+        ));
+        cases.push((
+            "jira_add_comment",
+            json!({"issue_key": dot, "comment": "x"}),
+            key_message.clone(),
+        ));
+        cases.push((
+            "jira_update_description",
+            json!({"issue_key": dot, "description": "x"}),
+            key_message.clone(),
+        ));
+        cases.push((
+            "jira_update_summary",
+            json!({"issue_key": dot, "summary": "x"}),
+            key_message.clone(),
+        ));
+        cases.push((
+            "jira_list_attachments",
+            json!({"issue_key": dot}),
+            key_message.clone(),
+        ));
+        cases.push((
+            "jira_add_attachment",
+            json!({"issue_key": dot, "filename": "a.txt", "file_base64": "eA=="}),
+            key_message.clone(),
+        ));
+        cases.push((
+            "jira_get_attachment_upload_url",
+            json!({"issue_key": dot, "filename": "a.txt"}),
+            key_message.clone(),
+        ));
+        cases.push((
+            "jira_delete_attachment",
+            json!({"attachment_id": dot}),
+            format!("attachment_id must be a numeric id, got {dot:?}"),
+        ));
+        cases.push((
+            "jira_get_transitions",
+            json!({"issue_key": dot}),
+            key_message.clone(),
+        ));
+        cases.push((
+            "jira_get_issue_history",
+            json!({"issue_key": dot, "max_results": 10, "start_at": 0}),
+            key_message.clone(),
+        ));
+        cases.push((
+            "jira_set_assignee",
+            json!({"issue_key": dot, "account_id": "5b10a2844c20165700ede21g"}),
+            key_message.clone(),
+        ));
+        cases.push((
+            "jira_transition_issue",
+            json!({"issue_key": dot, "transition_id": "11"}),
+            key_message.clone(),
+        ));
         cases.push((
             "jira_update_fields",
             json!({"issue_key": dot, "add_labels": ["x"]}),
@@ -1848,7 +1959,7 @@ async fn get_transitions_slims_targets_and_encodes_slash_in_key() {
     let mcp = Mcp::start().await;
     mcp.fake.on(
         "GET",
-        "/rest/api/3/issue/SWS%2F1/transitions",
+        "/rest/api/3/issue/PROJ%2F1/transitions",
         200,
         json!({"transitions": [
             {
@@ -1869,11 +1980,11 @@ async fn get_transitions_slims_targets_and_encodes_slash_in_key() {
     );
 
     let out = mcp
-        .call("jira_get_transitions", json!({"issue_key": "SWS/1"}))
+        .call("jira_get_transitions", json!({"issue_key": "PROJ/1"}))
         .await;
     assert_eq!(
         out,
-        json!({"key": "SWS/1", "transitions": [
+        json!({"key": "PROJ/1", "transitions": [
             {
                 "id": "21",
                 "name": "Start progress",
@@ -1901,7 +2012,7 @@ async fn issue_history_field_filter_is_case_insensitive() {
     let mcp = Mcp::start().await;
     mcp.fake.on(
         "GET",
-        "/rest/api/3/issue/SWS-1/changelog",
+        "/rest/api/3/issue/PROJ-1/changelog",
         200,
         json!({"startAt": 0, "maxResults": 100, "total": 2, "isLast": true, "values": [
             history_entry("2001", json!([
@@ -1916,13 +2027,13 @@ async fn issue_history_field_filter_is_case_insensitive() {
     let out = mcp
         .call(
             "jira_get_issue_history",
-            json!({"issue_key": "SWS-1", "field": " Status "}),
+            json!({"issue_key": "PROJ-1", "field": " Status "}),
         )
         .await;
     assert_eq!(
         out,
         json!({
-            "key": "SWS-1",
+            "key": "PROJ-1",
             "field": "status",
             "total_changes": 2,
             "returned": 1,
@@ -1947,7 +2058,7 @@ async fn issue_history_max_results_sets_resume_cursor() {
     let mcp = Mcp::start().await;
     mcp.fake.on(
         "GET",
-        "/rest/api/3/issue/SWS-1/changelog",
+        "/rest/api/3/issue/PROJ-1/changelog",
         200,
         json!({"total": 2, "isLast": false, "values": [
             history_entry("2001", json!([{"field": "status", "fromString": "To Do", "toString": "Done"}])),
@@ -1958,7 +2069,7 @@ async fn issue_history_max_results_sets_resume_cursor() {
     let out = mcp
         .call(
             "jira_get_issue_history",
-            json!({"issue_key": "SWS-1", "max_results": 1, "start_at": 5}),
+            json!({"issue_key": "PROJ-1", "max_results": 1, "start_at": 5}),
         )
         .await;
     assert_eq!(out["returned"], 1);
@@ -1990,7 +2101,7 @@ async fn issue_history_resumes_from_consumed_entries_across_pages() {
         &mcp,
         &site,
         "jira_get_issue_history",
-        json!({"issue_key": "SWS-1", "field": "status", "max_results": 5}),
+        json!({"issue_key": "PROJ-1", "field": "status", "max_results": 5}),
     )
     .await;
     let out = result_json(&resp);
@@ -2019,12 +2130,12 @@ async fn issue_history_resumes_from_consumed_entries_across_pages() {
 async fn transition_issue_posts_trimmed_id_and_returns_ok() {
     let mcp = Mcp::start().await;
     mcp.fake
-        .on_raw("POST", "/rest/api/3/issue/SWS-1/transitions", 204, "");
+        .on_raw("POST", "/rest/api/3/issue/PROJ-1/transitions", 204, "");
 
     let out = mcp
         .call(
             "jira_transition_issue",
-            json!({"issue_key": "SWS-1", "transition_id": " 31 "}),
+            json!({"issue_key": "PROJ-1", "transition_id": " 31 "}),
         )
         .await;
     assert_eq!(out, json!({"ok": true}));
@@ -2039,7 +2150,7 @@ async fn transition_issue_blank_id_fails_before_request() {
     let err = mcp
         .call_err(
             "jira_transition_issue",
-            json!({"issue_key": "SWS-1", "transition_id": "  "}),
+            json!({"issue_key": "PROJ-1", "transition_id": "  "}),
         )
         .await;
     assert_eq!(err["code"], -32602);
@@ -2053,26 +2164,26 @@ async fn transition_issue_blank_id_fails_before_request() {
 async fn set_assignee_sends_account_id_or_null_to_unassign() {
     let mcp = Mcp::start().await;
     mcp.fake
-        .on_raw("PUT", "/rest/api/3/issue/SWS-1/assignee", 204, "");
+        .on_raw("PUT", "/rest/api/3/issue/PROJ-1/assignee", 204, "");
 
     let out = mcp
         .call(
             "jira_set_assignee",
-            json!({"issue_key": "SWS-1", "account_id": "acc-1"}),
+            json!({"issue_key": "PROJ-1", "account_id": "acc-1"}),
         )
         .await;
     assert_eq!(out, json!({"ok": true}));
 
     mcp.call(
         "jira_set_assignee",
-        json!({"issue_key": "SWS-1", "account_id": "-1"}),
+        json!({"issue_key": "PROJ-1", "account_id": "-1"}),
     )
     .await;
-    mcp.call("jira_set_assignee", json!({"issue_key": "SWS-1"}))
+    mcp.call("jira_set_assignee", json!({"issue_key": "PROJ-1"}))
         .await;
     mcp.call(
         "jira_set_assignee",
-        json!({"issue_key": "SWS-1", "account_id": "  "}),
+        json!({"issue_key": "PROJ-1", "account_id": "  "}),
     )
     .await;
 
@@ -2100,10 +2211,10 @@ async fn list_boards_passes_filters_and_slims_values() {
         json!({"maxResults": 5, "startAt": 10, "total": 12, "isLast": false, "values": [
             {
                 "id": 7,
-                "name": "SWS board",
+                "name": "PROJ board",
                 "type": "scrum",
                 "self": "https://example.invalid/rest/agile/1.0/board/7",
-                "location": {"projectKey": "SWS", "displayName": "SWS"}
+                "location": {"projectKey": "PROJ", "displayName": "PROJ"}
             }
         ]}),
     );
@@ -2111,19 +2222,19 @@ async fn list_boards_passes_filters_and_slims_values() {
     let out = mcp
         .call(
             "jira_list_boards",
-            json!({"project_key": "SWS", "max_results": 5, "start_at": 10}),
+            json!({"project_key": "PROJ", "max_results": 5, "start_at": 10}),
         )
         .await;
     assert_eq!(
         out,
-        json!({"boards": [{"id": 7, "name": "SWS board", "type": "scrum"}], "isLast": false, "total": 12})
+        json!({"boards": [{"id": 7, "name": "PROJ board", "type": "scrum"}], "isLast": false, "total": 12})
     );
     assert_eq!(
         mcp.fake.only_request().query_pairs(),
         q(&[
             ("maxResults", "5"),
             ("startAt", "10"),
-            ("projectKeyOrId", "SWS")
+            ("projectKeyOrId", "PROJ")
         ])
     );
 }
@@ -2182,13 +2293,13 @@ async fn board_issues_board_scope_subtracts_backlog_and_applies_done_filter() {
         "GET",
         "/rest/software/1.0/board/7/issue",
         200,
-        json!({"isLast": true, "issues": [raw_issue("SWS-1", "On board"), raw_issue("SWS-2", "Also in backlog")]}),
+        json!({"isLast": true, "issues": [raw_issue("PROJ-1", "On board"), raw_issue("PROJ-2", "Also in backlog")]}),
     );
     mcp.fake.on(
         "GET",
         "/rest/software/1.0/board/7/backlog",
         200,
-        json!({"isLast": true, "issues": [raw_issue("SWS-2", "Also in backlog")]}),
+        json!({"isLast": true, "issues": [raw_issue("PROJ-2", "Also in backlog")]}),
     );
 
     let out = mcp.call("jira_board_issues", json!({"board_id": 7})).await;
@@ -2198,7 +2309,7 @@ async fn board_issues_board_scope_subtracts_backlog_and_applies_done_filter() {
             "scope": "board",
             "board_id": 7,
             "total": 1,
-            "issues": [slim_issue("SWS-1", "On board")],
+            "issues": [slim_issue("PROJ-1", "On board")],
             "truncated": false
         })
     );
@@ -2228,24 +2339,24 @@ async fn board_issues_all_scope_with_include_done_keeps_caller_jql() {
         "GET",
         "/rest/software/1.0/board/7/issue",
         200,
-        json!({"isLast": true, "issues": [raw_issue("SWS-1", "Done work")]}),
+        json!({"isLast": true, "issues": [raw_issue("PROJ-1", "Done work")]}),
     );
 
     let out = mcp
         .call(
             "jira_board_issues",
-            json!({"board_id": 7, "scope": "all", "include_done": true, "jql": "project = SWS ORDER BY updated DESC"}),
+            json!({"board_id": 7, "scope": "all", "include_done": true, "jql": "project = PROJ ORDER BY updated DESC"}),
         )
         .await;
     assert_eq!(out["scope"], "all");
-    assert_eq!(out["issues"], json!([slim_issue("SWS-1", "Done work")]));
+    assert_eq!(out["issues"], json!([slim_issue("PROJ-1", "Done work")]));
     let req = mcp.fake.only_request();
     assert_eq!(req.path, "/rest/software/1.0/board/7/issue");
     assert_eq!(
         req.query_pairs().last(),
         Some(&(
             "jql".to_string(),
-            "project = SWS ORDER BY updated DESC".to_string()
+            "project = PROJ ORDER BY updated DESC".to_string()
         ))
     );
 }
@@ -2263,7 +2374,7 @@ async fn board_issues_backlog_scope_puts_done_filter_before_order_by() {
     let out = mcp
         .call(
             "jira_board_issues",
-            json!({"board_id": 7, "scope": "backlog", "jql": "project = SWS ORDER BY updated DESC"}),
+            json!({"board_id": 7, "scope": "backlog", "jql": "project = PROJ ORDER BY updated DESC"}),
         )
         .await;
     assert_eq!(
@@ -2274,7 +2385,7 @@ async fn board_issues_backlog_scope_puts_done_filter_before_order_by() {
         mcp.fake.only_request().query_pairs().last(),
         Some(&(
             "jql".to_string(),
-            "(project = SWS) AND statusCategory != Done ORDER BY updated DESC".to_string()
+            "(project = PROJ) AND statusCategory != Done ORDER BY updated DESC".to_string()
         ))
     );
 }
@@ -2287,9 +2398,9 @@ async fn board_issues_paging_applies_to_final_list_and_rejects_bad_max() {
         "/rest/software/1.0/board/7/issue",
         200,
         json!({"isLast": true, "issues": [
-            raw_issue("SWS-1", "First"),
-            raw_issue("SWS-2", "Second"),
-            raw_issue("SWS-3", "Third")
+            raw_issue("PROJ-1", "First"),
+            raw_issue("PROJ-2", "Second"),
+            raw_issue("PROJ-3", "Third")
         ]}),
     );
 
@@ -2300,7 +2411,7 @@ async fn board_issues_paging_applies_to_final_list_and_rejects_bad_max() {
         )
         .await;
     assert_eq!(page["total"], 3);
-    assert_eq!(page["issues"], json!([slim_issue("SWS-2", "Second")]));
+    assert_eq!(page["issues"], json!([slim_issue("PROJ-2", "Second")]));
 
     for bad in [0, 101] {
         let err = mcp
@@ -2344,11 +2455,11 @@ async fn board_issues_follows_next_page_token_until_is_last() {
         vec![
             Answer::json(
                 200,
-                json!({"isLast": false, "nextPageToken": "a+b/c=", "issues": [raw_issue("SWS-1", "First")]}),
+                json!({"isLast": false, "nextPageToken": "a+b/c=", "issues": [raw_issue("PROJ-1", "First")]}),
             ),
             Answer::json(
                 200,
-                json!({"isLast": true, "issues": [raw_issue("SWS-2", "Second")]}),
+                json!({"isLast": true, "issues": [raw_issue("PROJ-2", "Second")]}),
             ),
         ],
     );
@@ -2358,7 +2469,10 @@ async fn board_issues_follows_next_page_token_until_is_last() {
         .await;
     assert_eq!(
         out["issues"],
-        json!([slim_issue("SWS-1", "First"), slim_issue("SWS-2", "Second")])
+        json!([
+            slim_issue("PROJ-1", "First"),
+            slim_issue("PROJ-2", "Second")
+        ])
     );
     assert_eq!(out["truncated"], false);
 
@@ -2391,13 +2505,13 @@ async fn board_issues_stops_when_token_missing() {
         "GET",
         "/rest/software/1.0/board/7/issue",
         200,
-        json!({"isLast": false, "issues": [raw_issue("SWS-1", "One")]}),
+        json!({"isLast": false, "issues": [raw_issue("PROJ-1", "One")]}),
     );
 
     let out = mcp
         .call("jira_board_issues", json!({"board_id": 7, "scope": "all"}))
         .await;
-    assert_eq!(out["issues"], json!([slim_issue("SWS-1", "One")]));
+    assert_eq!(out["issues"], json!([slim_issue("PROJ-1", "One")]));
     assert_eq!(out["truncated"], false);
     assert_eq!(
         requests_to(&mcp, "/rest/software/1.0/board/7/issue").len(),
@@ -2413,7 +2527,7 @@ async fn board_issues_reports_truncation_after_fifty_pages() {
         "GET",
         "/rest/software/1.0/board/7/issue",
         200,
-        json!({"isLast": false, "nextPageToken": "more", "issues": [raw_issue("SWS-9", "Looping")]}),
+        json!({"isLast": false, "nextPageToken": "more", "issues": [raw_issue("PROJ-9", "Looping")]}),
     );
 
     let out = mcp
@@ -2431,7 +2545,7 @@ async fn board_issues_board_scope_truncation_is_an_error() {
         "GET",
         "/rest/software/1.0/board/7/issue",
         200,
-        json!({"isLast": false, "nextPageToken": "more", "issues": [raw_issue("SWS-9", "Looping")]}),
+        json!({"isLast": false, "nextPageToken": "more", "issues": [raw_issue("PROJ-9", "Looping")]}),
     );
     mcp.fake.on(
         "GET",
@@ -2457,7 +2571,7 @@ async fn move_to_board_posts_keys_and_accepts_fifty() {
     let mcp = Mcp::start().await;
     mcp.fake
         .on_raw("POST", "/rest/agile/1.0/board/7/issue", 204, "");
-    let keys: Vec<String> = (1..=50).map(|n| format!("SWS-{n}")).collect();
+    let keys: Vec<String> = (1..=50).map(|n| format!("PROJ-{n}")).collect();
 
     let out = mcp
         .call(
@@ -2486,7 +2600,7 @@ async fn move_to_board_rejects_empty_and_too_many_keys_before_request() {
     assert_eq!(empty["code"], -32602);
     assert_eq!(empty["message"], "issue_keys must not be empty");
 
-    let too_many: Vec<String> = (1..=51).map(|n| format!("SWS-{n}")).collect();
+    let too_many: Vec<String> = (1..=51).map(|n| format!("PROJ-{n}")).collect();
     let over = mcp
         .call_err(
             "jira_move_to_board",
@@ -2506,7 +2620,7 @@ async fn move_blank_key_never_reaches_jira() {
     let mcp = Mcp::start().await;
     for tool in ["jira_move_to_board", "jira_move_to_backlog"] {
         let err = mcp
-            .call_err(tool, json!({"board_id": 7, "issue_keys": ["SWS-1", "  "]}))
+            .call_err(tool, json!({"board_id": 7, "issue_keys": ["PROJ-1", "  "]}))
             .await;
         assert_eq!(err["code"], -32602, "{tool}");
         assert_eq!(err["message"], "issue_keys[1] must not be blank", "{tool}");
@@ -2525,31 +2639,31 @@ async fn move_sends_padded_keys_trimmed() {
     let out = mcp
         .call(
             "jira_move_to_board",
-            json!({"board_id": 7, "issue_keys": ["  SWS-1 ", "SWS-2"]}),
+            json!({"board_id": 7, "issue_keys": ["  PROJ-1 ", "PROJ-2"]}),
         )
         .await;
     assert_eq!(
         out,
-        json!({"moved_to": "board", "board_id": 7, "issue_keys": ["SWS-1", "SWS-2"]})
+        json!({"moved_to": "board", "board_id": 7, "issue_keys": ["PROJ-1", "PROJ-2"]})
     );
     assert_eq!(
         mcp.fake.only_request().json(),
-        json!({"issues": ["SWS-1", "SWS-2"]})
+        json!({"issues": ["PROJ-1", "PROJ-2"]})
     );
 
     let out = mcp
         .call(
             "jira_move_to_backlog",
-            json!({"board_id": 7, "issue_keys": [" SWS-3\t"]}),
+            json!({"board_id": 7, "issue_keys": [" PROJ-3\t"]}),
         )
         .await;
     assert_eq!(
         out,
-        json!({"moved_to": "backlog", "board_id": 7, "issue_keys": ["SWS-3"]})
+        json!({"moved_to": "backlog", "board_id": 7, "issue_keys": ["PROJ-3"]})
     );
     let requests = mcp.fake.requests();
     assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1].json(), json!({"issues": ["SWS-3"]}));
+    assert_eq!(requests[1].json(), json!({"issues": ["PROJ-3"]}));
 }
 
 #[tokio::test]
@@ -2561,16 +2675,16 @@ async fn move_to_backlog_posts_board_scoped_endpoint() {
     let out = mcp
         .call(
             "jira_move_to_backlog",
-            json!({"board_id": 7, "issue_keys": ["SWS-1", "SWS-2"]}),
+            json!({"board_id": 7, "issue_keys": ["PROJ-1", "PROJ-2"]}),
         )
         .await;
     assert_eq!(
         out,
-        json!({"moved_to": "backlog", "board_id": 7, "issue_keys": ["SWS-1", "SWS-2"]})
+        json!({"moved_to": "backlog", "board_id": 7, "issue_keys": ["PROJ-1", "PROJ-2"]})
     );
     let req = mcp.fake.only_request();
     assert_eq!(req.path, "/rest/agile/1.0/backlog/7/issue");
-    assert_eq!(req.json(), json!({"issues": ["SWS-1", "SWS-2"]}));
+    assert_eq!(req.json(), json!({"issues": ["PROJ-1", "PROJ-2"]}));
 }
 
 // ---- jira_list_sprints / jira_move_to_sprint ----
@@ -2775,8 +2889,8 @@ async fn move_to_sprint_adds_then_ranks_after_last_other_issue() {
         "POST",
         SEARCH_JQL,
         vec![
-            sprint_search_reply(&["SWS-9"]),
-            sprint_search_reply(&["SWS-2"]),
+            sprint_search_reply(&["PROJ-9"]),
+            sprint_search_reply(&["PROJ-2"]),
         ],
     );
     mcp.fake.on_raw("PUT", RANK, 204, "");
@@ -2784,25 +2898,25 @@ async fn move_to_sprint_adds_then_ranks_after_last_other_issue() {
     let out = mcp
         .call(
             "jira_move_to_sprint",
-            json!({"sprint_id": 29, "issue_keys": ["SWS-1", "SWS-2"]}),
+            json!({"sprint_id": 29, "issue_keys": ["PROJ-1", "PROJ-2"]}),
         )
         .await;
     assert_eq!(
         out,
-        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["SWS-1", "SWS-2"], "ranked_after": "SWS-9"})
+        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["PROJ-1", "PROJ-2"], "ranked_after": "PROJ-9"})
     );
 
     let requests = mcp.fake.requests();
     assert_eq!(requests.len(), 4);
     assert_eq!(requests[0].method, "POST");
     assert_eq!(requests[0].path, SPRINT_ISSUE);
-    assert_eq!(requests[0].json(), json!({"issues": ["SWS-1", "SWS-2"]}));
+    assert_eq!(requests[0].json(), json!({"issues": ["PROJ-1", "PROJ-2"]}));
     assert_eq!(requests[1].method, "POST");
     assert_eq!(requests[1].path, SEARCH_JQL);
     assert_eq!(
         requests[1].json(),
         search_body(
-            r#"sprint = 29 AND key not in ("SWS-1", "SWS-2") ORDER BY Rank DESC"#,
+            r#"sprint = 29 AND key not in ("PROJ-1", "PROJ-2") ORDER BY Rank DESC"#,
             1
         )
     );
@@ -2810,7 +2924,7 @@ async fn move_to_sprint_adds_then_ranks_after_last_other_issue() {
     assert_eq!(requests[2].path, RANK);
     assert_eq!(
         requests[2].json(),
-        json!({"issues": ["SWS-1", "SWS-2"], "rankAfterIssue": "SWS-9"})
+        json!({"issues": ["PROJ-1", "PROJ-2"], "rankAfterIssue": "PROJ-9"})
     );
     assert_eq!(requests[3].method, "POST");
     assert_eq!(requests[3].path, SEARCH_JQL);
@@ -2825,18 +2939,18 @@ async fn move_to_sprint_single_key_into_empty_sprint_skips_rank() {
     mcp.fake.on_sequence(
         "POST",
         SEARCH_JQL,
-        vec![sprint_search_reply(&[]), sprint_search_reply(&["SWS-1"])],
+        vec![sprint_search_reply(&[]), sprint_search_reply(&["PROJ-1"])],
     );
 
     let out = mcp
         .call(
             "jira_move_to_sprint",
-            json!({"sprint_id": 29, "issue_keys": ["SWS-1"]}),
+            json!({"sprint_id": 29, "issue_keys": ["PROJ-1"]}),
         )
         .await;
     assert_eq!(
         out,
-        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["SWS-1"], "ranked_after": null})
+        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["PROJ-1"], "ranked_after": null})
     );
 
     let requests = mcp.fake.requests();
@@ -2847,7 +2961,7 @@ async fn move_to_sprint_single_key_into_empty_sprint_skips_rank() {
     assert_eq!(
         requests[1].json(),
         search_body(
-            r#"sprint = 29 AND key not in ("SWS-1") ORDER BY Rank DESC"#,
+            r#"sprint = 29 AND key not in ("PROJ-1") ORDER BY Rank DESC"#,
             1
         )
     );
@@ -2862,19 +2976,19 @@ async fn move_to_sprint_many_keys_into_empty_sprint_ranks_behind_first() {
     mcp.fake.on_sequence(
         "POST",
         SEARCH_JQL,
-        vec![sprint_search_reply(&[]), sprint_search_reply(&["SWS-2"])],
+        vec![sprint_search_reply(&[]), sprint_search_reply(&["PROJ-2"])],
     );
     mcp.fake.on_raw("PUT", RANK, 204, "");
 
     let out = mcp
         .call(
             "jira_move_to_sprint",
-            json!({"sprint_id": 29, "issue_keys": ["SWS-3", "SWS-1", "SWS-2"]}),
+            json!({"sprint_id": 29, "issue_keys": ["PROJ-3", "PROJ-1", "PROJ-2"]}),
         )
         .await;
     assert_eq!(
         out,
-        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["SWS-3", "SWS-1", "SWS-2"], "ranked_after": "SWS-3"})
+        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["PROJ-3", "PROJ-1", "PROJ-2"], "ranked_after": "PROJ-3"})
     );
 
     let requests = mcp.fake.requests();
@@ -2883,7 +2997,7 @@ async fn move_to_sprint_many_keys_into_empty_sprint_ranks_behind_first() {
     assert_eq!(requests[2].path, RANK);
     assert_eq!(
         requests[2].json(),
-        json!({"issues": ["SWS-1", "SWS-2"], "rankAfterIssue": "SWS-3"})
+        json!({"issues": ["PROJ-1", "PROJ-2"], "rankAfterIssue": "PROJ-3"})
     );
     assert_eq!(requests[3].json(), bottom_body());
 }
@@ -2903,13 +3017,13 @@ async fn move_to_sprint_rejects_empty_blank_and_fifty_one_keys_before_request() 
     let blank = mcp
         .call_err(
             "jira_move_to_sprint",
-            json!({"sprint_id": 29, "issue_keys": ["SWS-1", "  "]}),
+            json!({"sprint_id": 29, "issue_keys": ["PROJ-1", "  "]}),
         )
         .await;
     assert_eq!(blank["code"], -32602);
     assert_eq!(blank["message"], "issue_keys[1] must not be blank");
 
-    let too_many: Vec<String> = (1..=51).map(|n| format!("SWS-{n}")).collect();
+    let too_many: Vec<String> = (1..=51).map(|n| format!("PROJ-{n}")).collect();
     let over = mcp
         .call_err(
             "jira_move_to_sprint",
@@ -2932,8 +3046,8 @@ async fn move_to_sprint_drops_repeated_keys() {
         "POST",
         SEARCH_JQL,
         vec![
-            sprint_search_reply(&["SWS-9"]),
-            sprint_search_reply(&["SWS-2"]),
+            sprint_search_reply(&["PROJ-9"]),
+            sprint_search_reply(&["PROJ-2"]),
         ],
     );
     mcp.fake.on_raw("PUT", RANK, 204, "");
@@ -2941,27 +3055,27 @@ async fn move_to_sprint_drops_repeated_keys() {
     let out = mcp
         .call(
             "jira_move_to_sprint",
-            json!({"sprint_id": 29, "issue_keys": ["SWS-1", "SWS-2", "SWS-1"]}),
+            json!({"sprint_id": 29, "issue_keys": ["PROJ-1", "PROJ-2", "PROJ-1"]}),
         )
         .await;
     assert_eq!(
         out,
-        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["SWS-1", "SWS-2"], "ranked_after": "SWS-9"})
+        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["PROJ-1", "PROJ-2"], "ranked_after": "PROJ-9"})
     );
 
     let requests = mcp.fake.requests();
     assert_eq!(requests.len(), 4);
-    assert_eq!(requests[0].json(), json!({"issues": ["SWS-1", "SWS-2"]}));
+    assert_eq!(requests[0].json(), json!({"issues": ["PROJ-1", "PROJ-2"]}));
     assert_eq!(
         requests[1].json(),
         search_body(
-            r#"sprint = 29 AND key not in ("SWS-1", "SWS-2") ORDER BY Rank DESC"#,
+            r#"sprint = 29 AND key not in ("PROJ-1", "PROJ-2") ORDER BY Rank DESC"#,
             1
         )
     );
     assert_eq!(
         requests[2].json(),
-        json!({"issues": ["SWS-1", "SWS-2"], "rankAfterIssue": "SWS-9"})
+        json!({"issues": ["PROJ-1", "PROJ-2"], "rankAfterIssue": "PROJ-9"})
     );
     assert_eq!(requests[3].json(), bottom_body());
 }
@@ -2974,8 +3088,8 @@ async fn move_to_sprint_drops_case_insensitive_repeats() {
         "POST",
         SEARCH_JQL,
         vec![
-            sprint_search_reply(&["SWS-9"]),
-            sprint_search_reply(&["SWS-1"]),
+            sprint_search_reply(&["PROJ-9"]),
+            sprint_search_reply(&["PROJ-1"]),
         ],
     );
     mcp.fake.on_raw("PUT", RANK, 204, "");
@@ -2983,27 +3097,27 @@ async fn move_to_sprint_drops_case_insensitive_repeats() {
     let out = mcp
         .call(
             "jira_move_to_sprint",
-            json!({"sprint_id": 29, "issue_keys": ["SWS-1", "sws-1"]}),
+            json!({"sprint_id": 29, "issue_keys": ["PROJ-1", "proj-1"]}),
         )
         .await;
     assert_eq!(
         out,
-        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["SWS-1"], "ranked_after": "SWS-9"})
+        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["PROJ-1"], "ranked_after": "PROJ-9"})
     );
 
     let requests = mcp.fake.requests();
     assert_eq!(requests.len(), 4);
-    assert_eq!(requests[0].json(), json!({"issues": ["SWS-1"]}));
+    assert_eq!(requests[0].json(), json!({"issues": ["PROJ-1"]}));
     assert_eq!(
         requests[1].json(),
         search_body(
-            r#"sprint = 29 AND key not in ("SWS-1") ORDER BY Rank DESC"#,
+            r#"sprint = 29 AND key not in ("PROJ-1") ORDER BY Rank DESC"#,
             1
         )
     );
     assert_eq!(
         requests[2].json(),
-        json!({"issues": ["SWS-1"], "rankAfterIssue": "SWS-9"})
+        json!({"issues": ["PROJ-1"], "rankAfterIssue": "PROJ-9"})
     );
     assert_eq!(requests[3].json(), bottom_body());
 }
@@ -3017,21 +3131,21 @@ async fn move_to_sprint_barrier_matches_case_and_numeric_id() {
         SEARCH_JQL,
         vec![
             sprint_search_reply(&[]),
-            sprint_search_reply(&["SWS-5"]),
+            sprint_search_reply(&["PROJ-5"]),
             sprint_search_reply(&[]),
-            Answer::json(200, json!({"issues": [{"id": "10005", "key": "SWS-5"}]})),
+            Answer::json(200, json!({"issues": [{"id": "10005", "key": "PROJ-5"}]})),
         ],
     );
 
     let by_key = mcp
         .call(
             "jira_move_to_sprint",
-            json!({"sprint_id": 29, "issue_keys": ["sws-5"]}),
+            json!({"sprint_id": 29, "issue_keys": ["proj-5"]}),
         )
         .await;
     assert_eq!(
         by_key,
-        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["sws-5"], "ranked_after": null})
+        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["proj-5"], "ranked_after": null})
     );
     let by_id = mcp
         .call(
@@ -3064,7 +3178,7 @@ async fn move_to_sprint_unknown_sprint_stops_after_404() {
     let err = mcp
         .call_err(
             "jira_move_to_sprint",
-            json!({"sprint_id": 999, "issue_keys": ["SWS-1"]}),
+            json!({"sprint_id": 999, "issue_keys": ["PROJ-1"]}),
         )
         .await;
     assert_eq!(err["code"], -32603);
@@ -3090,7 +3204,7 @@ async fn move_to_sprint_barrier_error_says_issues_were_added() {
     let err = mcp
         .call_err(
             "jira_move_to_sprint",
-            json!({"sprint_id": 29, "issue_keys": ["SWS-1"]}),
+            json!({"sprint_id": 29, "issue_keys": ["PROJ-1"]}),
         )
         .await;
     assert_eq!(err["code"], -32603);
@@ -3111,7 +3225,7 @@ async fn move_to_sprint_lookup_failure_says_issues_were_added() {
     let err = mcp
         .call_err(
             "jira_move_to_sprint",
-            json!({"sprint_id": 29, "issue_keys": ["SWS-1"]}),
+            json!({"sprint_id": 29, "issue_keys": ["PROJ-1"]}),
         )
         .await;
     assert_eq!(err["code"], -32603);
@@ -3127,24 +3241,24 @@ async fn move_to_sprint_rank_failure_says_issues_were_added() {
     let mcp = Mcp::start().await;
     mcp.fake.on_raw("POST", SPRINT_ISSUE, 204, "");
     mcp.fake
-        .on_sequence("POST", SEARCH_JQL, vec![sprint_search_reply(&["SWS-9"])]);
+        .on_sequence("POST", SEARCH_JQL, vec![sprint_search_reply(&["PROJ-9"])]);
     mcp.fake.on_raw(
         "PUT",
         RANK,
         400,
-        r#"{"errorMessages":[],"errors":{"SWS-404":"Issue does not exist or you do not have permission to see it."}}"#,
+        r#"{"errorMessages":[],"errors":{"PROJ-404":"Issue does not exist or you do not have permission to see it."}}"#,
     );
 
     let err = mcp
         .call_err(
             "jira_move_to_sprint",
-            json!({"sprint_id": 29, "issue_keys": ["SWS-1"]}),
+            json!({"sprint_id": 29, "issue_keys": ["PROJ-1"]}),
         )
         .await;
     assert_eq!(err["code"], -32603);
     assert_eq!(
         err["message"],
-        r#"issues were added to sprint 29 but not ranked to the bottom: Jira returned 400 Bad Request: {"errorMessages":[],"errors":{"SWS-404":"Issue does not exist or you do not have permission to see it."}}"#
+        r#"issues were added to sprint 29 but not ranked to the bottom: Jira returned 400 Bad Request: {"errorMessages":[],"errors":{"PROJ-404":"Issue does not exist or you do not have permission to see it."}}"#
     );
     assert_eq!(mcp.fake.requests().len(), 3);
 }
@@ -3154,24 +3268,24 @@ async fn move_to_sprint_rank_partial_207_reports_failed_key() {
     let mcp = Mcp::start().await;
     mcp.fake.on_raw("POST", SPRINT_ISSUE, 204, "");
     mcp.fake
-        .on_sequence("POST", SEARCH_JQL, vec![sprint_search_reply(&["SWS-9"])]);
+        .on_sequence("POST", SEARCH_JQL, vec![sprint_search_reply(&["PROJ-9"])]);
     mcp.fake.on_raw(
         "PUT",
         RANK,
         207,
-        r#"{"entries":[{"issueId":1,"issueKey":"SWS-1","status":200},{"issueId":2,"issueKey":"SWS-2","status":400,"errors":["msg"]}]}"#,
+        r#"{"entries":[{"issueId":1,"issueKey":"PROJ-1","status":200},{"issueId":2,"issueKey":"PROJ-2","status":400,"errors":["msg"]}]}"#,
     );
 
     let err = mcp
         .call_err(
             "jira_move_to_sprint",
-            json!({"sprint_id": 29, "issue_keys": ["SWS-1", "SWS-2"]}),
+            json!({"sprint_id": 29, "issue_keys": ["PROJ-1", "PROJ-2"]}),
         )
         .await;
     assert_eq!(err["code"], -32603);
     assert_eq!(
         err["message"],
-        "issues were added to sprint 29 but not ranked to the bottom: Jira could not rank SWS-2: msg"
+        "issues were added to sprint 29 but not ranked to the bottom: Jira could not rank PROJ-2: msg"
     );
 }
 
@@ -3183,26 +3297,26 @@ async fn move_to_sprint_rank_207_all_ok_succeeds() {
         "POST",
         SEARCH_JQL,
         vec![
-            sprint_search_reply(&["SWS-9"]),
-            sprint_search_reply(&["SWS-2"]),
+            sprint_search_reply(&["PROJ-9"]),
+            sprint_search_reply(&["PROJ-2"]),
         ],
     );
     mcp.fake.on_raw(
         "PUT",
         RANK,
         207,
-        r#"{"entries":[{"issueId":1,"issueKey":"SWS-1","status":200},{"issueId":2,"issueKey":"SWS-2","status":200}]}"#,
+        r#"{"entries":[{"issueId":1,"issueKey":"PROJ-1","status":200},{"issueId":2,"issueKey":"PROJ-2","status":200}]}"#,
     );
 
     let out = mcp
         .call(
             "jira_move_to_sprint",
-            json!({"sprint_id": 29, "issue_keys": ["SWS-1", "SWS-2"]}),
+            json!({"sprint_id": 29, "issue_keys": ["PROJ-1", "PROJ-2"]}),
         )
         .await;
     assert_eq!(
         out,
-        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["SWS-1", "SWS-2"], "ranked_after": "SWS-9"})
+        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["PROJ-1", "PROJ-2"], "ranked_after": "PROJ-9"})
     );
     assert_eq!(mcp.fake.requests().len(), 4);
 }
@@ -3215,10 +3329,10 @@ async fn move_to_sprint_waits_until_search_shows_new_bottom() {
         "POST",
         SEARCH_JQL,
         vec![
-            sprint_search_reply(&["SWS-9"]),
-            sprint_search_reply(&["SWS-8"]),
-            sprint_search_reply(&["SWS-9"]),
-            sprint_search_reply(&["SWS-1"]),
+            sprint_search_reply(&["PROJ-9"]),
+            sprint_search_reply(&["PROJ-8"]),
+            sprint_search_reply(&["PROJ-9"]),
+            sprint_search_reply(&["PROJ-1"]),
         ],
     );
     mcp.fake.on_raw("PUT", RANK, 204, "");
@@ -3226,12 +3340,12 @@ async fn move_to_sprint_waits_until_search_shows_new_bottom() {
     let out = mcp
         .call(
             "jira_move_to_sprint",
-            json!({"sprint_id": 29, "issue_keys": ["SWS-1"]}),
+            json!({"sprint_id": 29, "issue_keys": ["PROJ-1"]}),
         )
         .await;
     assert_eq!(
         out,
-        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["SWS-1"], "ranked_after": "SWS-9"})
+        json!({"moved_to": "sprint", "sprint_id": 29, "issue_keys": ["PROJ-1"], "ranked_after": "PROJ-9"})
     );
 
     let requests = mcp.fake.requests();
@@ -3248,15 +3362,15 @@ async fn move_to_sprint_waits_until_search_shows_new_bottom() {
 async fn move_to_sprint_warns_when_search_never_shows_new_bottom() {
     let mcp = Mcp::start().await;
     mcp.fake.on_raw("POST", SPRINT_ISSUE, 204, "");
-    let mut answers: Vec<Answer> = vec![sprint_search_reply(&["SWS-9"])];
-    answers.extend((0..20).map(|_| sprint_search_reply(&["SWS-8"])));
+    let mut answers: Vec<Answer> = vec![sprint_search_reply(&["PROJ-9"])];
+    answers.extend((0..20).map(|_| sprint_search_reply(&["PROJ-8"])));
     mcp.fake.on_sequence("POST", SEARCH_JQL, answers);
     mcp.fake.on_raw("PUT", RANK, 204, "");
 
     let out = mcp
         .call(
             "jira_move_to_sprint",
-            json!({"sprint_id": 29, "issue_keys": ["SWS-1"]}),
+            json!({"sprint_id": 29, "issue_keys": ["PROJ-1"]}),
         )
         .await;
     assert_eq!(
@@ -3264,8 +3378,8 @@ async fn move_to_sprint_warns_when_search_never_shows_new_bottom() {
         json!({
             "moved_to": "sprint",
             "sprint_id": 29,
-            "issue_keys": ["SWS-1"],
-            "ranked_after": "SWS-9",
+            "issue_keys": ["PROJ-1"],
+            "ranked_after": "PROJ-9",
             "warning": SORT_WARNING
         })
     );
@@ -3286,7 +3400,7 @@ async fn search_pages_with_next_token_until_max_results() {
         reply(
             200,
             json!({
-                "issues": [raw_issue("SWS-1", "A"), raw_issue("SWS-2", "B")],
+                "issues": [raw_issue("PROJ-1", "A"), raw_issue("PROJ-2", "B")],
                 "isLast": false,
                 "nextPageToken": "t1"
             }),
@@ -3294,7 +3408,7 @@ async fn search_pages_with_next_token_until_max_results() {
         reply(
             200,
             json!({
-                "issues": [raw_issue("SWS-3", "C")],
+                "issues": [raw_issue("PROJ-3", "C")],
                 "isLast": true,
                 "total": 3
             }),
@@ -3307,7 +3421,7 @@ async fn search_pages_with_next_token_until_max_results() {
         &mcp,
         &site,
         "jira_search",
-        json!({"jql": "project = SWS", "max_results": 3}),
+        json!({"jql": "project = PROJ", "max_results": 3}),
     )
     .await;
     assert_eq!(
@@ -3316,7 +3430,7 @@ async fn search_pages_with_next_token_until_max_results() {
             "startAt": 0,
             "maxResults": 3,
             "total": 3,
-            "issues": [slim_issue("SWS-1", "A"), slim_issue("SWS-2", "B"), slim_issue("SWS-3", "C")],
+            "issues": [slim_issue("PROJ-1", "A"), slim_issue("PROJ-2", "B"), slim_issue("PROJ-3", "C")],
             "isLast": true,
             "nextPageToken": null
         })
@@ -3328,7 +3442,7 @@ async fn search_pages_with_next_token_until_max_results() {
     assert_eq!(
         seen[0].json(),
         json!({
-            "jql": "project = SWS",
+            "jql": "project = PROJ",
             "maxResults": 3,
             "fields": ["key", "summary", "status", "issuetype", "assignee", "updated"]
         })
@@ -3344,7 +3458,7 @@ async fn search_page_size_follows_max_results_and_start_at() {
     let page = |n: usize| -> Value {
         Value::Array(
             (1..=n)
-                .map(|i| raw_issue(&format!("SWS-{i}"), "x"))
+                .map(|i| raw_issue(&format!("PROJ-{i}"), "x"))
                 .collect(),
         )
     };
@@ -3362,7 +3476,7 @@ async fn search_page_size_follows_max_results_and_start_at() {
         &mcp,
         &site,
         "jira_search",
-        json!({"jql": "project = SWS", "max_results": 5}),
+        json!({"jql": "project = PROJ", "max_results": 5}),
     )
     .await;
     assert_eq!(sizes(&script), vec![5]);
@@ -3374,7 +3488,7 @@ async fn search_page_size_follows_max_results_and_start_at() {
         &mcp,
         &site,
         "jira_search",
-        json!({"jql": "project = SWS", "max_results": 5, "start_at": 3}),
+        json!({"jql": "project = PROJ", "max_results": 5, "start_at": 3}),
     )
     .await;
     assert_eq!(sizes(&script), vec![8]);
@@ -3385,7 +3499,7 @@ async fn search_page_size_follows_max_results_and_start_at() {
         &mcp,
         &site,
         "jira_search",
-        json!({"jql": "project = SWS", "max_results": 150}),
+        json!({"jql": "project = PROJ", "max_results": 150}),
     )
     .await;
     assert_eq!(resp["error"]["code"], -32602);
@@ -3408,7 +3522,7 @@ async fn search_page_size_follows_max_results_and_start_at() {
         &mcp,
         &site,
         "jira_search",
-        json!({"jql": "project = SWS", "max_results": 100, "start_at": 3}),
+        json!({"jql": "project = PROJ", "max_results": 100, "start_at": 3}),
     )
     .await;
     assert_eq!(sizes(&script), vec![100, 3]);
@@ -3420,7 +3534,7 @@ async fn search_start_at_skips_across_pages() {
         reply(
             200,
             json!({
-                "issues": [raw_issue("SWS-1", "A"), raw_issue("SWS-2", "B")],
+                "issues": [raw_issue("PROJ-1", "A"), raw_issue("PROJ-2", "B")],
                 "isLast": false,
                 "nextPageToken": "t1"
             }),
@@ -3428,7 +3542,7 @@ async fn search_start_at_skips_across_pages() {
         reply(
             200,
             json!({
-                "issues": [raw_issue("SWS-3", "C")],
+                "issues": [raw_issue("PROJ-3", "C")],
                 "isLast": true
             }),
         ),
@@ -3440,14 +3554,14 @@ async fn search_start_at_skips_across_pages() {
         &mcp,
         &site,
         "jira_search",
-        json!({"jql": "project = SWS", "start_at": 1, "max_results": 2}),
+        json!({"jql": "project = PROJ", "start_at": 1, "max_results": 2}),
     )
     .await;
     let out = result_json(&resp);
     assert_eq!(out["startAt"], 1);
     assert_eq!(
         out["issues"],
-        json!([slim_issue("SWS-2", "B"), slim_issue("SWS-3", "C")])
+        json!([slim_issue("PROJ-2", "B"), slim_issue("PROJ-3", "C")])
     );
     assert!(out["total"].is_null());
 }
@@ -3455,7 +3569,7 @@ async fn search_start_at_skips_across_pages() {
 #[tokio::test]
 async fn search_cursor_mode_passes_token_and_fields_untouched() {
     let mcp = Mcp::start().await;
-    let raw = raw_issue("SWS-1", "A");
+    let raw = raw_issue("PROJ-1", "A");
     mcp.fake.on(
         "POST",
         SEARCH_JQL,
@@ -3466,7 +3580,7 @@ async fn search_cursor_mode_passes_token_and_fields_untouched() {
     let out = mcp
         .call(
             "jira_search",
-            json!({"jql": "project = SWS", "fields": ["summary", "labels"], "next_page_token": "t1"}),
+            json!({"jql": "project = PROJ", "fields": ["summary", "labels"], "next_page_token": "t1"}),
         )
         .await;
     assert_eq!(out["issues"], json!([raw]));
@@ -3478,7 +3592,7 @@ async fn search_cursor_mode_passes_token_and_fields_untouched() {
     assert_eq!(
         mcp.fake.only_request().json(),
         json!({
-            "jql": "project = SWS",
+            "jql": "project = PROJ",
             "maxResults": 25,
             "fields": ["summary", "labels"],
             "nextPageToken": "t1"
@@ -3493,16 +3607,16 @@ async fn search_cursor_mode_with_token_only_slims_issues() {
         "POST",
         SEARCH_JQL,
         200,
-        json!({"issues": [raw_issue("SWS-1", "A")], "isLast": true}),
+        json!({"issues": [raw_issue("PROJ-1", "A")], "isLast": true}),
     );
 
     let out = mcp
         .call(
             "jira_search",
-            json!({"jql": "project = SWS", "next_page_token": "t1"}),
+            json!({"jql": "project = PROJ", "next_page_token": "t1"}),
         )
         .await;
-    assert_eq!(out["issues"], json!([slim_issue("SWS-1", "A")]));
+    assert_eq!(out["issues"], json!([slim_issue("PROJ-1", "A")]));
     assert!(out["nextPageToken"].is_null());
     let body = mcp.fake.only_request().json();
     assert_eq!(body["nextPageToken"], "t1");
@@ -3521,7 +3635,7 @@ async fn search_blank_token_is_not_sent() {
 
     mcp.call(
         "jira_search",
-        json!({"jql": "project = SWS", "next_page_token": "  "}),
+        json!({"jql": "project = PROJ", "next_page_token": "  "}),
     )
     .await;
     let body = mcp.fake.only_request().json();
@@ -3542,7 +3656,7 @@ async fn search_cursor_mode_login_failure_is_an_error() {
         &mcp,
         &site,
         "jira_search",
-        json!({"jql": "project = SWS", "fields": ["summary"]}),
+        json!({"jql": "project = PROJ", "fields": ["summary"]}),
     )
     .await;
     assert_eq!(resp["error"]["code"], -32603);
@@ -3562,7 +3676,7 @@ async fn login_failure_on_plain_search_is_an_error() {
     };
     let (site, _script) = scripted_jira(vec![failed]).await;
 
-    let resp = call_on_site(&mcp, &site, "jira_search", json!({"jql": "project = SWS"})).await;
+    let resp = call_on_site(&mcp, &site, "jira_search", json!({"jql": "project = PROJ"})).await;
     assert_eq!(resp["error"]["code"], -32603);
     assert_eq!(
         resp["error"]["message"],
@@ -3581,7 +3695,13 @@ async fn login_failure_on_get_issue_404_reports_auth_not_missing_issue() {
     };
     let (site, _script) = scripted_jira(vec![failed]).await;
 
-    let resp = call_on_site(&mcp, &site, "jira_get_issue", json!({"issue_key": "SWS-1"})).await;
+    let resp = call_on_site(
+        &mcp,
+        &site,
+        "jira_get_issue",
+        json!({"issue_key": "PROJ-1"}),
+    )
+    .await;
     assert_eq!(resp["error"]["code"], -32603);
     assert_eq!(
         resp["error"]["message"],
@@ -3603,7 +3723,7 @@ async fn login_failure_on_write_204_is_an_error() {
         &mcp,
         &site,
         "jira_update_summary",
-        json!({"issue_key": "SWS-1", "summary": "New title"}),
+        json!({"issue_key": "PROJ-1", "summary": "New title"}),
     )
     .await;
     assert_eq!(resp["error"]["code"], -32603);
@@ -3620,14 +3740,14 @@ async fn login_reason_ok_is_ignored() {
     let ok = Reply {
         status: 200,
         headers: vec![("X-Seraph-LoginReason", "OK")],
-        body: json!({"issues": [raw_issue("SWS-1", "A")], "isLast": true}).to_string(),
+        body: json!({"issues": [raw_issue("PROJ-1", "A")], "isLast": true}).to_string(),
     };
     let (site, _script) = scripted_jira(vec![ok]).await;
 
-    let resp = call_on_site(&mcp, &site, "jira_search", json!({"jql": "project = SWS"})).await;
+    let resp = call_on_site(&mcp, &site, "jira_search", json!({"jql": "project = PROJ"})).await;
     assert_eq!(
         result_json(&resp)["issues"],
-        json!([slim_issue("SWS-1", "A")])
+        json!([slim_issue("PROJ-1", "A")])
     );
 }
 
@@ -3641,7 +3761,7 @@ async fn search_validation_fails_before_request() {
     let start = mcp
         .call_err(
             "jira_search",
-            json!({"jql": "project = SWS", "start_at": 1, "next_page_token": "t1"}),
+            json!({"jql": "project = PROJ", "start_at": 1, "next_page_token": "t1"}),
         )
         .await;
     assert_eq!(start["code"], -32602);
@@ -3651,7 +3771,10 @@ async fn search_validation_fails_before_request() {
     );
 
     let no_fields = mcp
-        .call_err("jira_search", json!({"jql": "project = SWS", "fields": []}))
+        .call_err(
+            "jira_search",
+            json!({"jql": "project = PROJ", "fields": []}),
+        )
         .await;
     assert_eq!(no_fields["code"], -32602);
     assert_eq!(no_fields["message"], "fields must list at least one field");
@@ -3824,15 +3947,15 @@ async fn list_attachments_slims_and_counts() {
         "GET",
         ISSUE,
         200,
-        json!({"key": "SWS-1", "fields": {"attachment": [attachment_raw("10001", "screen.png")]}}),
+        json!({"key": "PROJ-1", "fields": {"attachment": [attachment_raw("10001", "screen.png")]}}),
     );
 
     let out = mcp
-        .call("jira_list_attachments", json!({"issue_key": "SWS-1"}))
+        .call("jira_list_attachments", json!({"issue_key": "PROJ-1"}))
         .await;
     assert_eq!(
         out,
-        json!({"key": "SWS-1", "attachments": [attachment_slim("10001", "screen.png")], "total": 1})
+        json!({"key": "PROJ-1", "attachments": [attachment_slim("10001", "screen.png")], "total": 1})
     );
     assert_eq!(
         mcp.fake.only_request().query_pairs(),
@@ -3844,12 +3967,12 @@ async fn list_attachments_slims_and_counts() {
 async fn list_attachments_without_field_is_empty() {
     let mcp = Mcp::start().await;
     mcp.fake
-        .on("GET", ISSUE, 200, json!({"key": "SWS-1", "fields": {}}));
+        .on("GET", ISSUE, 200, json!({"key": "PROJ-1", "fields": {}}));
 
     let out = mcp
-        .call("jira_list_attachments", json!({"issue_key": "SWS-1"}))
+        .call("jira_list_attachments", json!({"issue_key": "PROJ-1"}))
         .await;
-    assert_eq!(out, json!({"key": "SWS-1", "attachments": [], "total": 0}));
+    assert_eq!(out, json!({"key": "PROJ-1", "attachments": [], "total": 0}));
 }
 
 #[tokio::test]
@@ -3857,7 +3980,7 @@ async fn add_attachment_posts_multipart_and_slims_response() {
     let mcp = Mcp::start().await;
     mcp.fake.on(
         "POST",
-        "/rest/api/3/issue/SWS-1/attachments",
+        "/rest/api/3/issue/PROJ-1/attachments",
         200,
         json!([attachment_raw("10001", "report.pdf")]),
     );
@@ -3865,7 +3988,7 @@ async fn add_attachment_posts_multipart_and_slims_response() {
     let out = mcp
         .call(
             "jira_add_attachment",
-            json!({"issue_key": "SWS-1", "filename": "report.pdf", "file_base64": "aGVsbG8="}),
+            json!({"issue_key": "PROJ-1", "filename": "report.pdf", "file_base64": "aGVsbG8="}),
         )
         .await;
     assert_eq!(
@@ -3875,7 +3998,7 @@ async fn add_attachment_posts_multipart_and_slims_response() {
 
     let req = mcp.fake.only_request();
     assert_eq!(req.method, "POST");
-    assert_eq!(req.path, "/rest/api/3/issue/SWS-1/attachments");
+    assert_eq!(req.path, "/rest/api/3/issue/PROJ-1/attachments");
     let token = req.headers.get("x-atlassian-token").expect("token header");
     assert_eq!(token.to_str().expect("ascii"), "no-check");
     let basic = base64::engine::general_purpose::STANDARD.encode("tester@example.com:test-token");
@@ -3891,7 +4014,7 @@ async fn add_attachment_invalid_base64_is_invalid_params() {
     let err = mcp
         .call_err(
             "jira_add_attachment",
-            json!({"issue_key": "SWS-1", "filename": "a.png", "file_base64": "not base64!"}),
+            json!({"issue_key": "PROJ-1", "filename": "a.png", "file_base64": "not base64!"}),
         )
         .await;
     assert_eq!(err["code"], -32602);
@@ -3908,7 +4031,7 @@ async fn add_attachment_blank_filename_fails_before_request() {
     let err = mcp
         .call_err(
             "jira_add_attachment",
-            json!({"issue_key": "SWS-1", "filename": "  ", "file_base64": "aGVsbG8="}),
+            json!({"issue_key": "PROJ-1", "filename": "  ", "file_base64": "aGVsbG8="}),
         )
         .await;
     assert_eq!(err["code"], -32602);
@@ -3962,13 +4085,13 @@ async fn upload_url_ttl_defaults_and_bounds_are_enforced() {
     let default = mcp
         .call(
             "jira_get_attachment_upload_url",
-            json!({"issue_key": "SWS-1", "filename": "report.zip"}),
+            json!({"issue_key": "PROJ-1", "filename": "report.zip"}),
         )
         .await;
     assert_eq!(default["expires_in_seconds"], 600);
     assert_eq!(default["method"], "PUT");
     assert_eq!(default["single_use"], true);
-    assert_eq!(default["issue_key"], "SWS-1");
+    assert_eq!(default["issue_key"], "PROJ-1");
     assert_eq!(default["filename"], "report.zip");
     let url = default["upload_url"].as_str().expect("upload_url");
     assert!(url.starts_with(&format!("{}/upload/", mcp.base_url)));
@@ -3981,7 +4104,7 @@ async fn upload_url_ttl_defaults_and_bounds_are_enforced() {
         let out = mcp
             .call(
                 "jira_get_attachment_upload_url",
-                json!({"issue_key": "SWS-1", "filename": "report.zip", "ttl_seconds": requested}),
+                json!({"issue_key": "PROJ-1", "filename": "report.zip", "ttl_seconds": requested}),
             )
             .await;
         assert_eq!(out["expires_in_seconds"], expected, "ttl {requested}");
@@ -3990,7 +4113,7 @@ async fn upload_url_ttl_defaults_and_bounds_are_enforced() {
         let err = mcp
             .call_err(
                 "jira_get_attachment_upload_url",
-                json!({"issue_key": "SWS-1", "filename": "report.zip", "ttl_seconds": bad}),
+                json!({"issue_key": "PROJ-1", "filename": "report.zip", "ttl_seconds": bad}),
             )
             .await;
         assert_eq!(err["code"], -32602);
@@ -4008,10 +4131,10 @@ async fn upload_url_trims_key_and_rejects_blank_key() {
     let out = mcp
         .call(
             "jira_get_attachment_upload_url",
-            json!({"issue_key": "  SWS-1  ", "filename": " report.zip "}),
+            json!({"issue_key": "  PROJ-1  ", "filename": " report.zip "}),
         )
         .await;
-    assert_eq!(out["issue_key"], "SWS-1");
+    assert_eq!(out["issue_key"], "PROJ-1");
     assert_eq!(out["filename"], "report.zip");
 
     let err = mcp

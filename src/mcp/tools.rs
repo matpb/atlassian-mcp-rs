@@ -12,6 +12,7 @@ use crate::confluence::ConfluenceClient;
 use crate::credentials;
 use crate::error::{ClientError, ClientResult, check_range};
 use crate::jira::{self, JiraClient};
+use crate::path;
 use crate::transport::Http;
 use crate::upload::{self, UploadTickets};
 
@@ -965,7 +966,8 @@ struct BbDeleteVariableParams {
 impl AtlassianMcp {
     #[tool(
         name = "jira_get_issue",
-        description = "Fetch a Jira issue for an LLM: key, summary, description and comments. By default description/comments are **lossy plain text** extracted from Atlassian Document Format (ADF). Set include_adf=true to also get description_adf and per-comment body_adf (raw ADF JSON) so you can edit rich content without losing structure. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+        description = "Fetch a Jira issue for an LLM: key, summary, description and comments. By default description/comments are **lossy plain text** extracted from Atlassian Document Format (ADF). Set include_adf=true to also get description_adf and per-comment body_adf (raw ADF JSON) so you can edit rich content without losing structure. A comment restricted to a role or group carries visibility {type, value}; a public comment has no visibility field. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request.",
+        annotations(read_only_hint = true)
     )]
     async fn jira_get_issue(
         &self,
@@ -985,7 +987,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_add_comment",
-        description = "Add a comment on a Jira issue. Jira stores the body as Atlassian Document Format (ADF). Use content_format=plain (default) for simple text (line breaks become paragraphs). Use content_format=adf and pass a JSON **string** of a full ADF document {\"type\":\"doc\",\"version\":1,\"content\":[...]} for headings, bullet/ordered lists, links, code blocks, mentions, etc. Prefer ADF over plain text for better structure, formatting, and @mention support. See Atlassian Jira ADF structure docs."
+        description = "Add a comment on a Jira issue. Jira stores the body as Atlassian Document Format (ADF). Use content_format=plain (default) for simple text (line breaks become paragraphs). Use content_format=adf and pass a JSON **string** of a full ADF document {\"type\":\"doc\",\"version\":1,\"content\":[...]} for headings, bullet/ordered lists, links, code blocks, mentions, etc. Prefer ADF over plain text for better structure, formatting, and @mention support. See Atlassian Jira ADF structure docs.",
+        annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn jira_add_comment(
         &self,
@@ -1007,7 +1010,12 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_update_description",
-        description = "Replace the Jira issue description. Same content_format semantics as jira_add_comment: plain (default) wraps text as ADF paragraphs; adf accepts a JSON string of a full ADF document for rich formatting compatible with Jira Cloud REST API v3. Prefer ADF over plain text for better structure and formatting."
+        description = "Replace the Jira issue description. Same content_format semantics as jira_add_comment: plain (default) wraps text as ADF paragraphs; adf accepts a JSON string of a full ADF document for rich formatting compatible with Jira Cloud REST API v3. Prefer ADF over plain text for better structure and formatting.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
     )]
     async fn jira_update_description(
         &self,
@@ -1029,7 +1037,12 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_update_summary",
-        description = "Replace a Jira issue's summary (title) via PUT /rest/api/3/issue/{key}. Plain text, one line; surrounding whitespace is trimmed."
+        description = "Replace a Jira issue's summary (title) via PUT /rest/api/3/issue/{key}. Plain text, one line; surrounding whitespace is trimmed.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
     )]
     async fn jira_update_summary(
         &self,
@@ -1049,7 +1062,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_create_issue",
-        description = "Create a Jira issue (POST /rest/api/3/issue): project_key, issue_type name (e.g. Task), summary, and optional description. Optional description uses description_content_format plain (default) or adf (JSON string of full ADF document). Same ADF rules as jira_add_comment. Prefer ADF over plain text for better structure and formatting. Optional setup in the same request: labels, fix_versions (version names, or ids with fix_versions_as_ids=true; see jira_list_project_versions), parent (key of the epic or parent issue) and priority (name, e.g. High). Jira rejects the whole create with a 400 if one of them is not valid for the project, and then no issue is created. To put the new issue in a sprint, call jira_move_to_sprint with the returned key. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+        description = "Create a Jira issue (POST /rest/api/3/issue): project_key, issue_type name (e.g. Task), summary, and optional description. Optional description uses description_content_format plain (default) or adf (JSON string of full ADF document). Same ADF rules as jira_add_comment. Prefer ADF over plain text for better structure and formatting. Optional setup in the same request: labels, fix_versions (version names, or ids with fix_versions_as_ids=true; see jira_list_project_versions), parent (key of the epic or parent issue) and priority (name, e.g. High). Jira rejects the whole create with a 400 if one of them is not valid for the project, and then no issue is created. To put the new issue in a sprint, call jira_move_to_sprint with the returned key. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request.",
+        annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn jira_create_issue(
         &self,
@@ -1084,7 +1098,12 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_update_fields",
-        description = "Change labels, fix versions, parent and priority on an existing Jira issue in one request (PUT /rest/api/3/issue/{key}). Labels and fix versions are only ever added or removed one by one (add_labels, remove_labels, add_fix_versions, remove_fix_versions): values already on the issue that you do not name are kept, so this tool cannot wipe the existing list. To move an issue from one fix version to another, name the old one in remove_fix_versions and the new one in add_fix_versions. Fix versions are given by name (see jira_list_project_versions), or by id when fix_versions_as_ids is true. parent takes the key of the new parent issue (the epic for a story or task, or the parent of a sub-task) and replaces the current parent. priority takes a priority name such as High and replaces the current priority. Give at least one change. Jira applies the request as a whole: if it answers 400 (for example for a version that does not exist in the project), nothing was changed. Removing a label or version that is not on the issue is not an error. Summary, description and assignee have their own tools (jira_update_summary, jira_update_description, jira_set_assignee). Returns ok, issue_key and applied, the changes that were sent. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+        description = "Change labels, fix versions, parent and priority on an existing Jira issue in one request (PUT /rest/api/3/issue/{key}). Labels and fix versions are only ever added or removed one by one (add_labels, remove_labels, add_fix_versions, remove_fix_versions): values already on the issue that you do not name are kept, so this tool cannot wipe the existing list. To move an issue from one fix version to another, name the old one in remove_fix_versions and the new one in add_fix_versions. Fix versions are given by name (see jira_list_project_versions), or by id when fix_versions_as_ids is true. parent takes the key of the new parent issue (the epic for a story or task, or the parent of a sub-task) and replaces the current parent. priority takes a priority name such as High and replaces the current priority. Give at least one change. Jira applies the request as a whole: if it answers 400 (for example for a version that does not exist in the project), nothing was changed. Removing a label or version that is not on the issue is not an error. Summary, description and assignee have their own tools (jira_update_summary, jira_update_description, jira_set_assignee). Returns ok, issue_key and applied, the changes that were sent. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
     )]
     async fn jira_update_fields(
         &self,
@@ -1113,7 +1132,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_list_project_versions",
-        description = "List a Jira project's versions (releases) via GET /rest/api/3/project/{key}/versions: id, name, description, released, archived, startDate, releaseDate and overdue for each. Use a version's name (or id) as a fix version in jira_update_fields or jira_create_issue. unreleased_only=true keeps only versions that are neither released nor archived, the usual candidates for a fix version. Read-only. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+        description = "List a Jira project's versions (releases) via GET /rest/api/3/project/{key}/versions: id, name, description, released, archived, startDate, releaseDate and overdue for each. Use a version's name (or id) as a fix version in jira_update_fields or jira_create_issue. unreleased_only=true keeps only versions that are neither released nor archived, the usual candidates for a fix version. Read-only. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request.",
+        annotations(read_only_hint = true)
     )]
     async fn jira_list_project_versions(
         &self,
@@ -1133,7 +1153,12 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_update_comment",
-        description = "Replace the body of an existing Jira comment (PUT /rest/api/3/issue/{key}/comment/{id}). comment_id comes from jira_get_issue (comments[].id). The new body replaces the old one entirely, so to amend a comment send its full new text. Same content_format rules as jira_add_comment: plain (default) or adf (JSON string of a full ADF document; prefer it for formatting and @mentions). notify defaults to true; notify=false sends notifyUsers=false, asking Jira not to send notifications for this edit. Jira lets you edit your own comments, or any comment with the Edit all comments permission. Returns the updated comment: id, author, created, updated and plain-text body. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+        description = "Replace the body of an existing Jira comment (PUT /rest/api/3/issue/{key}/comment/{id}). comment_id comes from jira_get_issue (comments[].id). The new body replaces the old one entirely, so to amend a comment send its full new text. Same content_format rules as jira_add_comment: plain (default) or adf (JSON string of a full ADF document; prefer it for formatting and @mentions). notify defaults to true; notify=false sends notifyUsers=false, asking Jira not to send notifications for this edit. Jira lets you edit your own comments, or any comment with the Edit all comments permission. Returns the updated comment: id, author, created, updated and plain-text body. Editing a restricted comment keeps its restriction; the returned comment then carries visibility {type, value}. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
     )]
     async fn jira_update_comment(
         &self,
@@ -1155,7 +1180,12 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_delete_comment",
-        description = "Permanently delete a comment from a Jira issue (DELETE /rest/api/3/issue/{key}/comment/{id}). IRREVERSIBLE: there is no undo and no trash, so read the comment with jira_get_issue first if its text may still be needed. comment_id comes from jira_get_issue (comments[].id). Jira's API has no option to control notifications for a comment delete, so this tool has none. Jira lets you delete your own comments, or any comment with the Delete all comments permission. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+        description = "Permanently delete a comment from a Jira issue (DELETE /rest/api/3/issue/{key}/comment/{id}). IRREVERSIBLE: there is no undo and no trash, so read the comment with jira_get_issue first if its text may still be needed. comment_id comes from jira_get_issue (comments[].id). Jira's API has no option to control notifications for a comment delete, so this tool has none. Jira lets you delete your own comments, or any comment with the Delete all comments permission. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
     )]
     async fn jira_delete_comment(
         &self,
@@ -1175,7 +1205,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_list_link_types",
-        description = "List the issue link types configured on this Jira site (GET /rest/api/3/issueLinkType): id, name and the two relation phrases of each type, outward (e.g. blocks) and inward (e.g. is blocked by). Either phrase is a valid relation for jira_link_issues. Link types are configured per site, so read them here instead of guessing. Read-only. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+        description = "List the issue link types configured on this Jira site (GET /rest/api/3/issueLinkType): id, name and the two relation phrases of each type, outward (e.g. blocks) and inward (e.g. is blocked by). Either phrase is a valid relation for jira_link_issues. Link types are configured per site, so read them here instead of guessing. Read-only. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request.",
+        annotations(read_only_hint = true)
     )]
     async fn jira_list_link_types(
         &self,
@@ -1192,7 +1223,12 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_link_issues",
-        description = "Link two Jira issues (POST /rest/api/3/issueLink). The arguments read as one sentence, issue_key relation other_issue_key: issue_key=PROJ-1, relation=blocks, other_issue_key=PROJ-2 means PROJ-1 blocks PROJ-2; with relation=is blocked by it means PROJ-1 is blocked by PROJ-2. relation is one of this site's own phrases (blocks, is blocked by, duplicates, is duplicated by, relates to, ...), checked against the site's link types on every call; the tool works out Jira's inward and outward sides from the phrase, so there is no direction argument to get backwards. An unknown phrase fails with the list of phrases this site accepts and creates nothing. If one phrase belongs to two link types, pass link_type (the type's name). Returns statement, the sentence that is now true, e.g. \"PROJ-1 blocks PROJ-2\"; the link shows on both issues. Creating a link that already exists changes nothing. Does not change status or any other field. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+        description = "Link two Jira issues (POST /rest/api/3/issueLink). The arguments read as one sentence, issue_key relation other_issue_key: issue_key=PROJ-1, relation=blocks, other_issue_key=PROJ-2 means PROJ-1 blocks PROJ-2; with relation=is blocked by it means PROJ-1 is blocked by PROJ-2. relation is one of this site's own phrases (blocks, is blocked by, duplicates, is duplicated by, relates to, ...), checked against the site's link types on every call; the tool works out Jira's inward and outward sides from the phrase, so there is no direction argument to get backwards. An unknown phrase fails with the list of phrases this site accepts and creates nothing. If one phrase belongs to two link types, pass link_type (the type's name). Returns statement, the sentence that is now true, e.g. \"PROJ-1 blocks PROJ-2\"; the link shows on both issues. Creating a link that already exists changes nothing. Does not change status or any other field. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
     )]
     async fn jira_link_issues(
         &self,
@@ -1217,7 +1253,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_list_issue_links",
-        description = "List the links on a Jira issue (GET /rest/api/3/issue/{key}?fields=issuelinks). Each link has link_id, link_type, relation (the phrase as seen from this issue), other_issue (key, summary, status) and statement, a ready-made sentence such as \"PROJ-1 is blocked by PROJ-3\". link_id feeds jira_delete_issue_link. Read-only. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+        description = "List the links on a Jira issue (GET /rest/api/3/issue/{key}?fields=issuelinks). Each link has link_id, link_type, relation (the phrase as seen from this issue), other_issue (key, summary, status) and statement, a ready-made sentence such as \"PROJ-1 is blocked by PROJ-3\". link_id feeds jira_delete_issue_link. Read-only. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request.",
+        annotations(read_only_hint = true)
     )]
     async fn jira_list_issue_links(
         &self,
@@ -1237,7 +1274,12 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_delete_issue_link",
-        description = "Delete one issue link by link_id (DELETE /rest/api/3/issueLink/{linkId}); get the id from jira_list_issue_links. The link disappears from both issues; the issues themselves are not changed. There is no undo, but the same link can be created again with jira_link_issues. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+        description = "Delete one issue link by link_id (DELETE /rest/api/3/issueLink/{linkId}); get the id from jira_list_issue_links. The link disappears from both issues; the issues themselves are not changed. There is no undo, but the same link can be created again with jira_link_issues. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
     )]
     async fn jira_delete_issue_link(
         &self,
@@ -1257,7 +1299,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_get_transitions",
-        description = "List available transitions for a Jira issue. Returns transition IDs and target status names. Use the transition ID with `jira_transition_issue` to move an issue to a new status."
+        description = "List available transitions for a Jira issue. Returns transition IDs and target status names. Use the transition ID with `jira_transition_issue` to move an issue to a new status.",
+        annotations(read_only_hint = true)
     )]
     async fn jira_get_transitions(
         &self,
@@ -1277,7 +1320,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_get_issue_history",
-        description = "Fetch a Jira issue's change history (changelog): who changed what field, from what value to what, and when. Optional `field` narrows it to one field, e.g. `status` to get the full workflow timeline or `assignee` to see reassignments. Timestamps are returned verbatim from Jira, including its UTC offset. Use this rather than JQL when you need to prove who transitioned an issue and when."
+        description = "Fetch a Jira issue's change history (changelog): who changed what field, from what value to what, and when. Optional `field` narrows it to one field, e.g. `status` to get the full workflow timeline or `assignee` to see reassignments. Timestamps are returned verbatim from Jira, including its UTC offset. Use this rather than JQL when you need to prove who transitioned an issue and when.",
+        annotations(read_only_hint = true)
     )]
     async fn jira_get_issue_history(
         &self,
@@ -1297,7 +1341,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_transition_issue",
-        description = "Transition a Jira issue to a new status. Requires a transition_id obtained from `jira_get_transitions`. This changes the issue's workflow status (e.g. To Do → In Progress → Done)."
+        description = "Transition a Jira issue to a new status. Requires a transition_id obtained from `jira_get_transitions`. This changes the issue's workflow status (e.g. To Do → In Progress → Done).",
+        annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn jira_transition_issue(
         &self,
@@ -1317,7 +1362,12 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_set_assignee",
-        description = "Set the assignee for a Jira issue via PUT /rest/api/3/issue/{key}/assignee. Pass the assignee's Atlassian accountId (look up with `jira_search_users`). Pass `\"-1\"` to use the project's default assignee. Omit `account_id` (or pass null) to unassign the issue."
+        description = "Set the assignee for a Jira issue via PUT /rest/api/3/issue/{key}/assignee. Pass the assignee's Atlassian accountId (look up with `jira_search_users`). Pass `\"-1\"` to use the project's default assignee. Omit `account_id` (or pass null) to unassign the issue.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
     )]
     async fn jira_set_assignee(
         &self,
@@ -1337,7 +1387,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_list_boards",
-        description = "List Jira Agile boards (GET /rest/agile/1.0/board), optionally filtered to one project. Use the returned board `id` with jira_board_issues, jira_move_to_board, jira_move_to_backlog and jira_list_sprints."
+        description = "List Jira Agile boards (GET /rest/agile/1.0/board), optionally filtered to one project. Use the returned board `id` with jira_board_issues, jira_move_to_board, jira_move_to_backlog and jira_list_sprints.",
+        annotations(read_only_hint = true)
     )]
     async fn jira_list_boards(
         &self,
@@ -1382,7 +1433,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_board_issues",
-        description = "List a Jira Agile board's issues, split by scope: \"board\" (default, issues on the board's columns), \"backlog\" (issues in the board's backlog), or \"all\" (board + backlog combined). On a team-managed board, backlog membership has NO JQL equivalent -- `/rest/software/1.0/board/{id}/issue` returns backlog issues too, so scope=\"board\" is computed as the set difference of that endpoint's keys minus `/rest/software/1.0/board/{id}/backlog`'s keys. include_done=false (default) adds `statusCategory != Done` to the JQL. start_at/max_results paginate the FINAL list, after scope filtering."
+        description = "List a Jira Agile board's issues, split by scope: \"board\" (default, issues on the board's columns), \"backlog\" (issues in the board's backlog), or \"all\" (board + backlog combined). On a team-managed board, backlog membership has NO JQL equivalent -- `/rest/software/1.0/board/{id}/issue` returns backlog issues too, so scope=\"board\" is computed as the set difference of that endpoint's keys minus `/rest/software/1.0/board/{id}/backlog`'s keys. include_done=false (default) adds `statusCategory != Done` to the JQL. start_at/max_results paginate the FINAL list, after scope filtering.",
+        annotations(read_only_hint = true)
     )]
     async fn jira_board_issues(
         &self,
@@ -1471,7 +1523,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_move_to_board",
-        description = "Move issues from a board's backlog onto the board (POST /rest/agile/1.0/board/{id}/issue). Does NOT change issue status -- only backlog/board membership. Up to 50 issue keys per call (Jira's cap)."
+        description = "Move issues from a board's backlog onto the board (POST /rest/agile/1.0/board/{id}/issue). Does NOT change issue status -- only backlog/board membership. Up to 50 issue keys per call (Jira's cap).",
+        annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn jira_move_to_board(
         &self,
@@ -1496,7 +1549,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_move_to_backlog",
-        description = "Move issues from a board onto its backlog (POST /rest/agile/1.0/backlog/{id}/issue, the board-scoped form -- the boardless /backlog/issue endpoint is scrum-only). Does NOT change issue status -- only backlog/board membership. Up to 50 issue keys per call (Jira's cap)."
+        description = "Move issues from a board onto its backlog (POST /rest/agile/1.0/backlog/{id}/issue, the board-scoped form -- the boardless /backlog/issue endpoint is scrum-only). Does NOT change issue status -- only backlog/board membership. Up to 50 issue keys per call (Jira's cap).",
+        annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn jira_move_to_backlog(
         &self,
@@ -1521,7 +1575,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_list_sprints",
-        description = "List a Jira Agile board's sprints (GET /rest/agile/1.0/board/{id}/sprint), active and future by default. Use the returned sprint `id` with jira_move_to_sprint. Only active and future sprints accept issues. A board without sprints (Kanban or sprints turned off) returns Jira's 400 \"The board does not support sprints\". Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+        description = "List a Jira Agile board's sprints (GET /rest/agile/1.0/board/{id}/sprint), active and future by default. Use the returned sprint `id` with jira_move_to_sprint. Only active and future sprints accept issues. A board without sprints (Kanban or sprints turned off) returns Jira's 400 \"The board does not support sprints\". Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request.",
+        annotations(read_only_hint = true)
     )]
     async fn jira_list_sprints(
         &self,
@@ -1574,7 +1629,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_move_to_sprint",
-        description = "Add issues to a sprint (POST /rest/agile/1.0/sprint/{id}/issue) and rank them at the bottom of that sprint in the order given (PUT /rest/agile/1.0/issue/rank), so a To Do issue lands at the bottom of the sprint's To Do column. Takes a sprint `id` from jira_list_sprints; an issue already in another active or future sprint moves to this one. Does NOT change issue status. For a new issue, create it with jira_create_issue first. Up to 50 issue keys per call (Jira's cap). Returns `ranked_after`, the issue they now follow (null when the sprint held nothing else). The call waits a few seconds until Jira's search shows the new order, so back-to-back calls stack in call order; a `warning` in the output means that did not happen and a second call with the same keys fixes the order. If the error says the issues were added but not ranked, the add stuck and calling again with the same keys is safe. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request."
+        description = "Add issues to a sprint (POST /rest/agile/1.0/sprint/{id}/issue) and rank them at the bottom of that sprint in the order given (PUT /rest/agile/1.0/issue/rank), so a To Do issue lands at the bottom of the sprint's To Do column. Takes a sprint `id` from jira_list_sprints; an issue already in another active or future sprint moves to this one. Does NOT change issue status. For a new issue, create it with jira_create_issue first. Up to 50 issue keys per call (Jira's cap). Returns `ranked_after`, the issue they now follow (null when the sprint held nothing else). The call waits a few seconds until Jira's search shows the new order, so back-to-back calls stack in call order; a `warning` in the output means that did not happen and a second call with the same keys fixes the order. If the error says the issues were added but not ranked, the add stuck and calling again with the same keys is safe. Requires X-Atlassian-Site-Url, X-Atlassian-Email, and X-Atlassian-Api-Token on every MCP HTTP request.",
+        annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn jira_move_to_sprint(
         &self,
@@ -1646,7 +1702,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_search",
-        description = "Search Jira issues using JQL via POST /rest/api/3/search/jql. Returns trimmed issues plus isLast and nextPageToken for cursor pagination (offset start_at is applied by fetching pages until enough issues are skipped). Optional `fields` (list of Jira field names) returns Jira's untouched issues (key + fields map); optional `next_page_token` continues from a previous response. Either one switches to single-page cursor mode (no start_at)."
+        description = "Search Jira issues using JQL via POST /rest/api/3/search/jql. Returns trimmed issues plus isLast and nextPageToken for cursor pagination (offset start_at is applied by fetching pages until enough issues are skipped). Optional `fields` (list of Jira field names) returns Jira's untouched issues (key + fields map); optional `next_page_token` continues from a previous response. Either one switches to single-page cursor mode (no start_at).",
+        annotations(read_only_hint = true)
     )]
     async fn jira_search(
         &self,
@@ -1672,7 +1729,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_search_users",
-        description = "Search for Jira users by name or email. Returns accountId (needed for ADF @mentions), displayName, emailAddress, and active status. Use accountId in ADF mention nodes: {\"type\":\"mention\",\"attrs\":{\"id\":\"<accountId>\",\"text\":\"@DisplayName\"}}."
+        description = "Search for Jira users by name or email. Returns accountId (needed for ADF @mentions), displayName, emailAddress, and active status. Use accountId in ADF mention nodes: {\"type\":\"mention\",\"attrs\":{\"id\":\"<accountId>\",\"text\":\"@DisplayName\"}}.",
+        annotations(read_only_hint = true)
     )]
     async fn jira_search_users(
         &self,
@@ -1692,7 +1750,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_list_attachments",
-        description = "List all attachments on a Jira issue. Returns attachment id, filename, mimeType, size, download URL, created date, and author."
+        description = "List all attachments on a Jira issue. Returns attachment id, filename, mimeType, size, download URL, created date, and author.",
+        annotations(read_only_hint = true)
     )]
     async fn jira_list_attachments(
         &self,
@@ -1712,7 +1771,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_add_attachment",
-        description = "Upload a small file attachment to a Jira issue, content as a base64-encoded string. For anything beyond a few hundred KB use jira_get_attachment_upload_url and send the raw bytes with curl instead. Returns the created attachment metadata."
+        description = "Upload a small file attachment to a Jira issue, content as a base64-encoded string. For anything beyond a few hundred KB use jira_get_attachment_upload_url and send the raw bytes with curl instead. Returns the created attachment metadata.",
+        annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn jira_add_attachment(
         &self,
@@ -1739,7 +1799,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_get_attachment_upload_url",
-        description = "Get a one-shot, short-lived URL to upload a LOCAL file as a Jira attachment without base64. Then run the returned `curl` command (raw bytes, PUT, no auth headers needed): the server forwards the bytes straight to Jira using the credentials of this call and stores nothing. Each URL works exactly once. Returns `upload_url`, `curl`, `expires_in_seconds`."
+        description = "Get a one-shot, short-lived URL to upload a LOCAL file as a Jira attachment without base64. Then run the returned `curl` command (raw bytes, PUT, no auth headers needed): the server forwards the bytes straight to Jira using the credentials of this call and stores nothing. Each URL works exactly once. Returns `upload_url`, `curl`, `expires_in_seconds`.",
+        annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn jira_get_attachment_upload_url(
         &self,
@@ -1755,6 +1816,7 @@ impl AtlassianMcp {
                 None,
             ));
         }
+        path::checked("issue_key", &issue_key).map_err(ErrorData::from)?;
         let ttl_seconds = p.ttl_seconds.unwrap_or(upload::DEFAULT_TTL.as_secs());
         check_range("ttl_seconds", ttl_seconds, 1, upload::MAX_TTL.as_secs())
             .map_err(ErrorData::from)?;
@@ -1790,7 +1852,12 @@ impl AtlassianMcp {
 
     #[tool(
         name = "jira_delete_attachment",
-        description = "Delete an attachment from Jira by its attachment ID. Use jira_list_attachments or jira_get_issue to find attachment IDs."
+        description = "Delete an attachment from Jira by its attachment ID. Use jira_list_attachments or jira_get_issue to find attachment IDs.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
     )]
     async fn jira_delete_attachment(
         &self,
@@ -1810,7 +1877,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "confluence_search",
-        description = "Search Confluence content using CQL (Confluence Query Language). Returns id, title, type, excerpt, and web UI path hints."
+        description = "Search Confluence content using CQL (Confluence Query Language). Returns id, title, type, excerpt, and web UI path hints.",
+        annotations(read_only_hint = true)
     )]
     async fn confluence_search(
         &self,
@@ -1830,7 +1898,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "confluence_get_page",
-        description = "Fetch a Confluence page by content ID. Returns a trimmed JSON view: id, title, status, space (key/name), version, lastUpdated, body.storage (truncated if very long), and webui/tinyui links only."
+        description = "Fetch a Confluence page by content ID. Returns a trimmed JSON view: id, title, status, space (key/name), version, lastUpdated, body.storage (truncated if very long), and webui/tinyui links only.",
+        annotations(read_only_hint = true)
     )]
     async fn confluence_get_page(
         &self,
@@ -1847,7 +1916,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "confluence_create_page",
-        description = "Create a new Confluence page via the v2 API. Body can be Confluence storage format (XHTML) or wiki markup. Returns the created page's id, title, status, and webui link."
+        description = "Create a new Confluence page via the v2 API. Body can be Confluence storage format (XHTML) or wiki markup. Returns the created page's id, title, status, and webui link.",
+        annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn confluence_create_page(
         &self,
@@ -1874,7 +1944,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "confluence_update_page",
-        description = "Update an existing Confluence page (storage format). Pass `version`, the version number you read with confluence_get_page: the update is refused if the page has changed since, so re-read it and retry. Change the body in one of two ways: `edits`, a list of {find, replace} pairs applied in order to the current storage body, where each `find` must appear exactly once (copy it verbatim from confluence_get_page, including tags and attributes); or `body`, the complete new body. Give one of the two, or neither to change only the title. Optional `title` renames the page; optional `version_message` is the history note. Returns id, title, the new version number and message, the body length, and the webui link. Requires X-Atlassian-Site-Url, X-Atlassian-Email and X-Atlassian-Api-Token."
+        description = "Update an existing Confluence page (storage format). Pass `version`, the version number you read with confluence_get_page: the update is refused if the page has changed since, so re-read it and retry. Change the body in one of two ways: `edits`, a list of {find, replace} pairs applied in order to the current storage body, where each `find` must appear exactly once (copy it verbatim from confluence_get_page, including tags and attributes); or `body`, the complete new body. Give one of the two, or neither to change only the title. Optional `title` renames the page; optional `version_message` is the history note. Returns id, title, the new version number and message, the body length, and the webui link. Requires X-Atlassian-Site-Url, X-Atlassian-Email and X-Atlassian-Api-Token.",
+        annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn confluence_update_page(
         &self,
@@ -1905,7 +1976,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_list_repositories",
-        description = "List repositories in a Bitbucket workspace (Cloud REST 2.0). Requires X-Bitbucket-Workspace, X-Bitbucket-Username, X-Bitbucket-Api-Token (legacy alias: X-Bitbucket-App-Password); optional X-Bitbucket-Base-Url (default https://api.bitbucket.org/2.0). Optional `workspace` overrides the header."
+        description = "List repositories in a Bitbucket workspace (Cloud REST 2.0). Requires X-Bitbucket-Workspace, X-Bitbucket-Username, X-Bitbucket-Api-Token (legacy alias: X-Bitbucket-App-Password); optional X-Bitbucket-Base-Url (default https://api.bitbucket.org/2.0). Optional `workspace` overrides the header.",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_list_repositories(
         &self,
@@ -1929,7 +2001,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_get_repository",
-        description = "Get repository metadata (Bitbucket Cloud REST 2.0 GET .../repositories/{workspace}/{repo_slug})."
+        description = "Get repository metadata (Bitbucket Cloud REST 2.0 GET .../repositories/{workspace}/{repo_slug}).",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_get_repository(
         &self,
@@ -1948,7 +2021,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_list_branches",
-        description = "List branches in a repository (`refs/branches`). Optional `name_filter` uses Bitbucket query `name~\"...\"`."
+        description = "List branches in a repository (`refs/branches`). Optional `name_filter` uses Bitbucket query `name~\"...\"`.",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_list_branches(
         &self,
@@ -1973,7 +2047,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_list_tags",
-        description = "List tags (GET .../refs/tags). Returns Bitbucket's JSON unchanged: values[].name, values[].target.hash, values[].target.date, next. Optional `sort` (e.g. -target.date) and `q` filter."
+        description = "List tags (GET .../refs/tags). Returns Bitbucket's JSON unchanged: values[].name, values[].target.hash, values[].target.date, next. Optional `sort` (e.g. -target.date) and `q` filter.",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_list_tags(
         &self,
@@ -1999,7 +2074,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_list_pull_requests",
-        description = "List pull requests for a repository. Optional `state`: OPEN, MERGED, DECLINED, SUPERSEDED."
+        description = "List pull requests for a repository. Optional `state`: OPEN, MERGED, DECLINED, SUPERSEDED.",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_list_pull_requests(
         &self,
@@ -2025,7 +2101,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_get_pull_request",
-        description = "Get a single pull request by id."
+        description = "Get a single pull request by id.",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_get_pull_request(
         &self,
@@ -2048,7 +2125,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_create_pull_request",
-        description = "Open a pull request from `source_branch` into `destination_branch` in the same repository. Optionally add `reviewers` (list of Bitbucket account UUIDs)."
+        description = "Open a pull request from `source_branch` into `destination_branch` in the same repository. Optionally add `reviewers` (list of Bitbucket account UUIDs).",
+        annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn bitbucket_create_pull_request(
         &self,
@@ -2076,7 +2154,12 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_update_pull_request",
-        description = "Edit a pull request's `description` and/or `title`. NOT a patch: Bitbucket's update endpoint REPLACES the fields it receives and resets the ones it doesn't, so this tool GETs the PR first and re-sends its current title, description, reviewers, destination branch and close_source_branch for whatever you omit. Consequences: (1) `description` REPLACES the whole existing body, it is not appended to, so read the PR with `bitbucket_get_pull_request` first if you mean to keep any of the old text; (2) an empty-string `description` clears the body; (3) omitting a field leaves it as-is, but because the carried-over values are read moments before the write, a concurrent edit in the Bitbucket UI can be overwritten."
+        description = "Edit a pull request's `description` and/or `title`. NOT a patch: Bitbucket's update endpoint REPLACES the fields it receives and resets the ones it doesn't, so this tool GETs the PR first and re-sends its current title, description, reviewers, destination branch and close_source_branch for whatever you omit. Consequences: (1) `description` REPLACES the whole existing body, it is not appended to, so read the PR with `bitbucket_get_pull_request` first if you mean to keep any of the old text; (2) an empty-string `description` clears the body; (3) omitting a field leaves it as-is, but because the carried-over values are read moments before the write, a concurrent edit in the Bitbucket UI can be overwritten.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
     )]
     async fn bitbucket_update_pull_request(
         &self,
@@ -2101,7 +2184,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_get_pull_request_diff",
-        description = "Raw unified diff for a pull request (text). Returned JSON: { \"diff\": \"...\" }."
+        description = "Raw unified diff for a pull request (text). Returned JSON: { \"diff\": \"...\" }.",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_get_pull_request_diff(
         &self,
@@ -2125,7 +2209,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_get_pull_request_diffstat",
-        description = "Per-file diff statistics for a pull request (JSON from Bitbucket `diffstat` endpoint)."
+        description = "Per-file diff statistics for a pull request (JSON from Bitbucket `diffstat` endpoint).",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_get_pull_request_diffstat(
         &self,
@@ -2150,7 +2235,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_list_pull_request_comments",
-        description = "List comments on a pull request (paginated; use `next` in the response to fetch more)."
+        description = "List comments on a pull request (paginated; use `next` in the response to fetch more).",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_list_pull_request_comments(
         &self,
@@ -2175,7 +2261,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_get_pull_request_comment",
-        description = "Fetch one pull request comment by id."
+        description = "Fetch one pull request comment by id.",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_get_pull_request_comment(
         &self,
@@ -2199,7 +2286,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_create_pull_request_comment",
-        description = "Add a PR comment. Use `parent_comment_id` to reply, or `inline_path` + `inline_to` for an inline comment."
+        description = "Add a PR comment. Use `parent_comment_id` to reply, or `inline_path` + `inline_to` for an inline comment.",
+        annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn bitbucket_create_pull_request_comment(
         &self,
@@ -2226,7 +2314,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_reply_pull_request_comment",
-        description = "Reply to an existing pull request comment (sets `parent` to `parent_comment_id`)."
+        description = "Reply to an existing pull request comment (sets `parent` to `parent_comment_id`).",
+        annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn bitbucket_reply_pull_request_comment(
         &self,
@@ -2253,7 +2342,12 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_update_pull_request_comment",
-        description = "Edit a pull request comment body (`content.raw`). Use this to apply revised text or fixups."
+        description = "Edit a pull request comment body (`content.raw`). Use this to apply revised text or fixups.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
     )]
     async fn bitbucket_update_pull_request_comment(
         &self,
@@ -2278,7 +2372,12 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_delete_pull_request_comment",
-        description = "Delete a pull request comment (requires permission)."
+        description = "Delete a pull request comment (requires permission).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
     )]
     async fn bitbucket_delete_pull_request_comment(
         &self,
@@ -2302,7 +2401,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_list_commits",
-        description = "List commits. `revision` (branch, tag or commit; default HEAD) or `include`/`exclude` (commits reachable from include and not from exclude, each a string or list). Bitbucket JSON unchanged (values, next); for later pages pass `page` and, if present in the `next` link, `ctx`."
+        description = "List commits. `revision` (branch, tag or commit; default HEAD) or `include`/`exclude` (commits reachable from include and not from exclude, each a string or list). Bitbucket JSON unchanged (values, next); for later pages pass `page` and, if present in the `next` link, `ctx`.",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_list_commits(
         &self,
@@ -2330,7 +2430,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_get_commit",
-        description = "Get a single commit by hash (`GET .../commit/{commit}`)."
+        description = "Get a single commit by hash (`GET .../commit/{commit}`).",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_get_commit(
         &self,
@@ -2349,7 +2450,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_get_file",
-        description = "Raw file content at a commit, tag or branch (GET .../src/{commit}/{path}), returned as plain text. A missing file fails with `Bitbucket returned 404 Not Found: ...`."
+        description = "Raw file content at a commit, tag or branch (GET .../src/{commit}/{path}), returned as plain text. A missing file fails with `Bitbucket returned 404 Not Found: ...`.",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_get_file(
         &self,
@@ -2370,7 +2472,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_file_history",
-        description = "Commits that touched a file (GET .../filehistory/{commit}/{path}), Bitbucket JSON unchanged: values[].commit.hash, next. `page` is the opaque cursor from the `next` link's page= value, passed verbatim."
+        description = "Commits that touched a file (GET .../filehistory/{commit}/{path}), Bitbucket JSON unchanged: values[].commit.hash, next. `page` is the opaque cursor from the `next` link's page= value, passed verbatim.",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_file_history(
         &self,
@@ -2396,7 +2499,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_list_pull_request_activity",
-        description = "Activity stream for a pull request (approvals, comments, updates, etc.)."
+        description = "Activity stream for a pull request (approvals, comments, updates, etc.).",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_list_pull_request_activity(
         &self,
@@ -2421,7 +2525,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_approve_pull_request",
-        description = "Approve a pull request as the authenticated user."
+        description = "Approve a pull request as the authenticated user.",
+        annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn bitbucket_approve_pull_request(
         &self,
@@ -2444,7 +2549,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_unapprove_pull_request",
-        description = "Withdraw your approval on a pull request."
+        description = "Withdraw your approval on a pull request.",
+        annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn bitbucket_unapprove_pull_request(
         &self,
@@ -2467,7 +2573,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_request_changes",
-        description = "Request changes on a pull request as the authenticated user."
+        description = "Request changes on a pull request as the authenticated user.",
+        annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn bitbucket_request_changes(
         &self,
@@ -2490,7 +2597,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_remove_request_changes",
-        description = "Withdraw your request for changes on a pull request."
+        description = "Withdraw your request for changes on a pull request.",
+        annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn bitbucket_remove_request_changes(
         &self,
@@ -2513,7 +2621,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_decline_pull_request",
-        description = "Decline (reject) a pull request. Optional `message`."
+        description = "Decline (reject) a pull request. Optional `message`.",
+        annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn bitbucket_decline_pull_request(
         &self,
@@ -2537,7 +2646,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_merge_pull_request",
-        description = "Merge an open pull request. Optional `merge_strategy`: merge_commit, squash, fast_forward; optional `close_source_branch`, `message`."
+        description = "Merge an open pull request. Optional `merge_strategy`: merge_commit, squash, fast_forward; optional `close_source_branch`, `message`.",
+        annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn bitbucket_merge_pull_request(
         &self,
@@ -2563,7 +2673,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_search_users",
-        description = "Search workspace members by display name or nickname. Returns user UUIDs, display names, and nicknames. Use this to look up reviewer UUIDs before adding them to a pull request."
+        description = "Search workspace members by display name or nickname. Returns user UUIDs, display names, and nicknames. Use this to look up reviewer UUIDs before adding them to a pull request.",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_search_users(
         &self,
@@ -2589,7 +2700,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_list_pipelines",
-        description = "List pipeline runs for a repository, newest first (GET .../pipelines?sort=-created_on). Compact per-run summary: build_number, uuid, state (PENDING/IN_PROGRESS/COMPLETED), result (SUCCESSFUL/FAILED/STOPPED/ERROR), target ref, commit, trigger, creator, timing and the web URL. Optional `target_branch` filters the fetched page. Set `raw` for the full Bitbucket payload. Poll `bitbucket_get_pipeline` to watch one run finish."
+        description = "List pipeline runs for a repository, newest first (GET .../pipelines?sort=-created_on). Compact per-run summary: build_number, uuid, state (PENDING/IN_PROGRESS/COMPLETED), result (SUCCESSFUL/FAILED/STOPPED/ERROR), target ref, commit, trigger, creator, timing and the web URL. Optional `target_branch` filters the fetched page. Set `raw` for the full Bitbucket payload. Poll `bitbucket_get_pipeline` to watch one run finish.",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_list_pipelines(
         &self,
@@ -2615,7 +2727,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_get_pipeline",
-        description = "Get one pipeline run by build number or UUID. A run is finished when `state` is COMPLETED; `result` then says SUCCESSFUL, FAILED, STOPPED or ERROR. While running, `stage` shows RUNNING/PAUSED/HALTED. A pipeline with a manual step (e.g. a production deploy) sits at IN_PROGRESS/PAUSED indefinitely after its automatic steps finish, so when monitoring a deploy check `bitbucket_list_pipeline_steps` or `bitbucket_list_deployments` rather than waiting for COMPLETED."
+        description = "Get one pipeline run by build number or UUID. A run is finished when `state` is COMPLETED; `result` then says SUCCESSFUL, FAILED, STOPPED or ERROR. While running, `stage` shows RUNNING/PAUSED/HALTED. A pipeline with a manual step (e.g. a production deploy) sits at IN_PROGRESS/PAUSED indefinitely after its automatic steps finish, so when monitoring a deploy check `bitbucket_list_pipeline_steps` or `bitbucket_list_deployments` rather than waiting for COMPLETED.",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_get_pipeline(
         &self,
@@ -2639,7 +2752,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_list_pipeline_steps",
-        description = "List the steps of a pipeline run with per-step state, result, deployment environment, timing and the step UUID needed by `bitbucket_get_pipeline_step_log`."
+        description = "List the steps of a pipeline run with per-step state, result, deployment environment, timing and the step UUID needed by `bitbucket_get_pipeline_step_log`.",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_list_pipeline_steps(
         &self,
@@ -2663,7 +2777,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_get_pipeline_step_log",
-        description = "Fetch the console log of one pipeline step (GET .../steps/{step_uuid}/log). Returns the LAST `tail_chars` characters (default 20000) plus `total_chars` and `truncated_head`, so a failed step's error is usually in the first call. Logs of steps still running may be partial or 404 until the step starts."
+        description = "Fetch the console log of one pipeline step (GET .../steps/{step_uuid}/log). Returns the LAST `tail_chars` characters (default 20000) plus `total_chars` and `truncated_head`, so a failed step's error is usually in the first call. Logs of steps still running may be partial or 404 until the step starts.",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_get_pipeline_step_log(
         &self,
@@ -2688,7 +2803,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_trigger_pipeline",
-        description = "Start a pipeline (POST .../pipelines). `ref_name` is the branch (or tag, with `ref_type` = `tag`); optional `commit_hash` pins the run to a commit on that ref; optional `custom_pipeline` names a `custom:` pipeline from bitbucket-pipelines.yml; optional `variables` are passed to it. Returns the new run's summary (build_number, uuid) for polling with `bitbucket_get_pipeline`. This runs real CI/CD, including deployments, so confirm the ref and pipeline name first."
+        description = "Start a pipeline (POST .../pipelines). `ref_name` is the branch (or tag, with `ref_type` = `tag`); optional `commit_hash` pins the run to a commit on that ref; optional `custom_pipeline` names a `custom:` pipeline from bitbucket-pipelines.yml; optional `variables` are passed to it. Returns the new run's summary (build_number, uuid) for polling with `bitbucket_get_pipeline`. This runs real CI/CD, including deployments, so confirm the ref and pipeline name first.",
+        annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn bitbucket_trigger_pipeline(
         &self,
@@ -2715,7 +2831,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_stop_pipeline",
-        description = "Stop a running pipeline (POST .../pipelines/{pipeline}/stopPipeline). Bitbucket rejects the call once the run has completed."
+        description = "Stop a running pipeline (POST .../pipelines/{pipeline}/stopPipeline). Bitbucket rejects the call once the run has completed.",
+        annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn bitbucket_stop_pipeline(
         &self,
@@ -2738,7 +2855,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_list_deployments",
-        description = "List deployments for a repository, newest first: environment, state (COMPLETED/IN_PROGRESS/UNDEPLOYED), status (SUCCESSFUL/FAILED/STOPPED), the pipeline build_number and commit that produced it, and timing. Set `raw` for the full payload."
+        description = "List deployments for a repository, newest first: environment, state (COMPLETED/IN_PROGRESS/UNDEPLOYED), status (SUCCESSFUL/FAILED/STOPPED), the pipeline build_number and commit that produced it, and timing. Set `raw` for the full payload.",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_list_deployments(
         &self,
@@ -2765,7 +2883,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_list_deployment_environments",
-        description = "List a repository's deployment environments (uuid, name, slug, type Test/Staging/Production, rank). The `environment` argument of the pipeline-variable tools accepts any of name, slug or uuid."
+        description = "List a repository's deployment environments (uuid, name, slug, type Test/Staging/Production, rank). The `environment` argument of the pipeline-variable tools accepts any of name, slug or uuid.",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_list_deployment_environments(
         &self,
@@ -2786,7 +2905,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_list_pipeline_variables",
-        description = "List pipeline variables. Omit `environment` for repository-level variables (GET .../pipelines_config/variables); pass an environment name, slug or UUID for that deployment's variables (GET .../deployments_config/environments/{uuid}/variables). Deployment-level values override repository-level ones with the same key. Secured variables come back without a value."
+        description = "List pipeline variables. Omit `environment` for repository-level variables (GET .../pipelines_config/variables); pass an environment name, slug or UUID for that deployment's variables (GET .../deployments_config/environments/{uuid}/variables). Deployment-level values override repository-level ones with the same key. Secured variables come back without a value.",
+        annotations(read_only_hint = true)
     )]
     async fn bitbucket_list_pipeline_variables(
         &self,
@@ -2811,7 +2931,8 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_create_pipeline_variable",
-        description = "Create a pipeline variable at repository level (omit `environment`) or for one deployment environment (name, slug or UUID). `secured` makes it write-only. Needs an API token with the admin:pipeline:bitbucket scope; a read-only token gets 403 `required privilege scopes`."
+        description = "Create a pipeline variable at repository level (omit `environment`) or for one deployment environment (name, slug or UUID). `secured` makes it write-only. Needs an API token with the admin:pipeline:bitbucket scope; a read-only token gets 403 `required privilege scopes`.",
+        annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn bitbucket_create_pipeline_variable(
         &self,
@@ -2837,7 +2958,12 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_update_pipeline_variable",
-        description = "Update an existing pipeline variable, addressed by key name or UUID, at repository level (omit `environment`) or in one deployment environment. Read-modify-write: fields you omit are carried over from the current variable. A secured variable's value cannot be read back, so `value` is required to update one. Needs the admin:pipeline:bitbucket scope."
+        description = "Update an existing pipeline variable, addressed by key name or UUID, at repository level (omit `environment`) or in one deployment environment. Read-modify-write: fields you omit are carried over from the current variable. A secured variable's value cannot be read back, so `value` is required to update one. Needs the admin:pipeline:bitbucket scope.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
     )]
     async fn bitbucket_update_pipeline_variable(
         &self,
@@ -2864,7 +2990,12 @@ impl AtlassianMcp {
 
     #[tool(
         name = "bitbucket_delete_pipeline_variable",
-        description = "Delete a pipeline variable, addressed by key name or UUID, at repository level (omit `environment`) or in one deployment environment. Irreversible; a secured value cannot be recovered afterwards. Needs the admin:pipeline:bitbucket scope."
+        description = "Delete a pipeline variable, addressed by key name or UUID, at repository level (omit `environment`) or in one deployment environment. Irreversible; a secured value cannot be recovered afterwards. Needs the admin:pipeline:bitbucket scope.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
     )]
     async fn bitbucket_delete_pipeline_variable(
         &self,
@@ -3036,10 +3167,10 @@ mod tests {
 
     #[test]
     fn effective_jql_no_order_by() {
-        let out = build_effective_jql(Some("project = SWS"), false);
+        let out = build_effective_jql(Some("project = PROJ"), false);
         assert_eq!(
             out.as_deref(),
-            Some("(project = SWS) AND statusCategory != Done")
+            Some("(project = PROJ) AND statusCategory != Done")
         );
     }
 
@@ -3078,7 +3209,7 @@ mod tests {
 
     #[test]
     fn effective_jql_done_filter_lands_before_order_by_tail() {
-        let out = build_effective_jql(Some("project = SWS ORDER BY updated DESC"), false).unwrap();
+        let out = build_effective_jql(Some("project = PROJ ORDER BY updated DESC"), false).unwrap();
         let done_idx = out
             .find("statusCategory != Done")
             .expect("done filter present");
@@ -3179,7 +3310,7 @@ mod tests {
 
     #[test]
     fn validate_issue_keys_accepts_one_and_fifty() {
-        let keys = |n: usize| -> Vec<String> { (0..n).map(|i| format!("SWS-{i}")).collect() };
+        let keys = |n: usize| -> Vec<String> { (0..n).map(|i| format!("PROJ-{i}")).collect() };
         assert!(validate_issue_keys(&keys(1)).is_ok());
         assert!(validate_issue_keys(&keys(50)).is_ok());
     }
@@ -3190,7 +3321,7 @@ mod tests {
         assert_eq!(err.code.0, -32602);
         assert_eq!(err.message, "issue_keys must not be empty");
 
-        let keys: Vec<String> = (0..51).map(|i| format!("SWS-{i}")).collect();
+        let keys: Vec<String> = (0..51).map(|i| format!("PROJ-{i}")).collect();
         let err = validate_issue_keys(&keys).unwrap_err();
         assert_eq!(err.code.0, -32602);
         assert_eq!(

@@ -3,7 +3,7 @@ use serde_json::json;
 
 use super::harness::Mcp;
 
-const ISSUE_ATTACHMENTS: &str = "/rest/api/3/issue/SWS-1/attachments";
+const ISSUE_ATTACHMENTS: &str = "/rest/api/3/issue/PROJ-1/attachments";
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
@@ -42,7 +42,7 @@ async fn upload_happy_path_posts_multipart_to_jira() {
         200,
         json!([{"id": "10", "filename": "a b.png", "size": 5}]),
     );
-    let url = upload_url(&mcp, "SWS-1", "a b.png").await;
+    let url = upload_url(&mcp, "PROJ-1", "a b.png").await;
 
     let (status, body) = put(&url, b"hello").await;
     assert_eq!(status, 200);
@@ -78,7 +78,7 @@ async fn upload_token_is_single_use() {
     let mcp = Mcp::start().await;
     mcp.fake
         .on("POST", ISSUE_ATTACHMENTS, 200, json!([{"id": "10"}]));
-    let url = upload_url(&mcp, "SWS-1", "a.png").await;
+    let url = upload_url(&mcp, "PROJ-1", "a.png").await;
 
     let (first, _) = put(&url, b"hello").await;
     assert_eq!(first, 200);
@@ -110,7 +110,7 @@ async fn upload_unknown_token_is_404() {
 #[tokio::test]
 async fn upload_empty_body_is_400() {
     let mcp = Mcp::start().await;
-    let url = upload_url(&mcp, "SWS-1", "a.png").await;
+    let url = upload_url(&mcp, "PROJ-1", "a.png").await;
     let (status, body) = put(&url, b"").await;
     assert_eq!(status, 400);
     assert_eq!(body, "Empty request body");
@@ -120,7 +120,7 @@ async fn upload_empty_body_is_400() {
 #[tokio::test]
 async fn upload_over_limit_is_413_and_burns_ticket() {
     let mcp = Mcp::start_with_max_upload(4).await;
-    let url = upload_url(&mcp, "SWS-1", "a.png").await;
+    let url = upload_url(&mcp, "PROJ-1", "a.png").await;
 
     let (status, body) = put(&url, b"hello").await;
     assert_eq!(status, 413);
@@ -139,7 +139,7 @@ async fn upload_over_limit_is_413_and_burns_ticket() {
 async fn upload_jira_error_is_502() {
     let mcp = Mcp::start().await;
     mcp.fake.on_raw("POST", ISSUE_ATTACHMENTS, 500, "boom");
-    let url = upload_url(&mcp, "SWS-1", "a.png").await;
+    let url = upload_url(&mcp, "PROJ-1", "a.png").await;
 
     let (status, body) = put(&url, b"hello").await;
     assert_eq!(status, 502);
@@ -153,7 +153,7 @@ async fn upload_url_tool_rejects_blank_filename() {
     let err = mcp
         .call_err(
             "jira_get_attachment_upload_url",
-            json!({"issue_key": "SWS-1", "filename": "   "}),
+            json!({"issue_key": "PROJ-1", "filename": "   "}),
         )
         .await;
     assert_eq!(err["code"], -32602);
@@ -167,7 +167,7 @@ async fn upload_url_curl_hint_is_shell_quoted() {
     let out = mcp
         .call(
             "jira_get_attachment_upload_url",
-            json!({"issue_key": "SWS-1", "filename": "it's.png"}),
+            json!({"issue_key": "PROJ-1", "filename": "it's.png"}),
         )
         .await;
     let url = out["upload_url"].as_str().expect("upload_url is a string");

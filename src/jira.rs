@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use crate::credentials::AtlassianCredentials;
 use crate::error::{ClientError, ClientResult, check_range};
+use crate::path;
 use crate::transport::{self, Http};
 
 const COMMENT_PAGE_SIZE: u32 = 100;
@@ -72,12 +73,8 @@ impl JiraClient {
         issue_key: &str,
         include_adf: bool,
     ) -> ClientResult<Value> {
-        let key = issue_key.trim();
-        if key.is_empty() {
-            return Err(ClientError::invalid("issue_key must not be empty"));
-        }
-
-        let enc = encode_path_segment(key);
+        let key = path::checked("issue_key", issue_key)?;
+        let enc = path::segment("issue_key", key)?;
         let issue_url = format!(
             "{}/issue/{}?fields=summary,description,attachment,status",
             self.api_root, enc
@@ -179,16 +176,9 @@ impl JiraClient {
     }
 
     pub async fn add_comment_with_body(&self, issue_key: &str, body: Value) -> ClientResult<Value> {
-        let key = issue_key.trim();
-        if key.is_empty() {
-            return Err(ClientError::invalid("issue_key must not be empty"));
-        }
+        let key = path::segment("issue_key", issue_key)?;
 
-        let url = format!(
-            "{}/issue/{}/comment",
-            self.api_root,
-            encode_path_segment(key)
-        );
+        let url = format!("{}/issue/{}/comment", self.api_root, key);
         let payload = json!({ "body": body });
 
         self.post_json(&url, &payload).await
@@ -202,15 +192,10 @@ impl JiraClient {
         body: Value,
         notify: bool,
     ) -> ClientResult<Value> {
-        let key = path_key("issue_key", issue_key)?;
-        let id = numeric_id("comment_id", comment_id)?;
+        let key = path::segment("issue_key", issue_key)?;
+        let id = path::numeric_segment("comment_id", comment_id)?;
 
-        let mut url = format!(
-            "{}/issue/{}/comment/{}",
-            self.api_root,
-            encode_path_segment(key),
-            encode_path_segment(id)
-        );
+        let mut url = format!("{}/issue/{}/comment/{}", self.api_root, key, id);
         if !notify {
             url.push_str("?notifyUsers=false");
         }
@@ -228,15 +213,10 @@ impl JiraClient {
 
     /// Delete a comment (`DELETE /rest/api/3/issue/{key}/comment/{id}`); Jira offers no notify option here.
     pub async fn delete_comment(&self, issue_key: &str, comment_id: &str) -> ClientResult<Value> {
-        let key = path_key("issue_key", issue_key)?;
-        let id = numeric_id("comment_id", comment_id)?;
+        let key = path::segment("issue_key", issue_key)?;
+        let id = path::numeric_segment("comment_id", comment_id)?;
 
-        let url = format!(
-            "{}/issue/{}/comment/{}",
-            self.api_root,
-            encode_path_segment(key),
-            encode_path_segment(id)
-        );
+        let url = format!("{}/issue/{}/comment/{}", self.api_root, key, id);
         let req = self
             .http
             .delete(&url)
@@ -251,12 +231,9 @@ impl JiraClient {
         issue_key: &str,
         description: Value,
     ) -> ClientResult<Value> {
-        let key = issue_key.trim();
-        if key.is_empty() {
-            return Err(ClientError::invalid("issue_key must not be empty"));
-        }
+        let key = path::segment("issue_key", issue_key)?;
 
-        let url = format!("{}/issue/{}", self.api_root, encode_path_segment(key));
+        let url = format!("{}/issue/{}", self.api_root, key);
         let payload = json!({
             "fields": {
                 "description": description
@@ -268,12 +245,9 @@ impl JiraClient {
 
     /// Replace the issue summary (`PUT /rest/api/3/issue/{key}`).
     pub async fn update_summary(&self, issue_key: &str, summary: &str) -> ClientResult<Value> {
-        let key = issue_key.trim();
-        if key.is_empty() {
-            return Err(ClientError::invalid("issue_key must not be empty"));
-        }
+        let key = path::segment("issue_key", issue_key)?;
 
-        let url = format!("{}/issue/{}", self.api_root, encode_path_segment(key));
+        let url = format!("{}/issue/{}", self.api_root, key);
         let payload = summary_payload(summary)?;
 
         self.put_json(&url, &payload).await
@@ -285,10 +259,14 @@ impl JiraClient {
         issue_key: &str,
         changes: &FieldChanges,
     ) -> ClientResult<Value> {
-        let key = path_key("issue_key", issue_key)?;
+        let key = path::checked("issue_key", issue_key)?;
         let (payload, applied) = update_fields_payload(changes)?;
 
-        let url = format!("{}/issue/{}", self.api_root, encode_path_segment(key));
+        let url = format!(
+            "{}/issue/{}",
+            self.api_root,
+            path::segment("issue_key", key)?
+        );
         self.put_json(&url, &payload).await?;
 
         Ok(json!({ "ok": true, "issue_key": key, "applied": applied }))
@@ -300,12 +278,12 @@ impl JiraClient {
         project_key: &str,
         unreleased_only: bool,
     ) -> ClientResult<Value> {
-        let key = path_key("project_key", project_key)?;
+        let key = path::checked("project_key", project_key)?;
 
         let url = format!(
             "{}/project/{}/versions",
             self.api_root,
-            encode_path_segment(key)
+            path::segment("project_key", key)?
         );
         let raw: Value = self.get_json(&url).await?;
         let list = raw.as_array().ok_or_else(|| {
@@ -383,12 +361,12 @@ impl JiraClient {
 
     /// List an issue's links, each read from this issue's side (`GET /rest/api/3/issue/{key}?fields=issuelinks`).
     pub async fn list_issue_links(&self, issue_key: &str) -> ClientResult<Value> {
-        let key = path_key("issue_key", issue_key)?;
+        let key = path::checked("issue_key", issue_key)?;
 
         let url = format!(
             "{}/issue/{}?fields=issuelinks",
             self.api_root,
-            encode_path_segment(key)
+            path::segment("issue_key", key)?
         );
         let raw: Value = self.get_json(&url).await?;
         let key_out = raw.get("key").and_then(Value::as_str).unwrap_or(key);
@@ -413,9 +391,9 @@ impl JiraClient {
 
     /// Delete one issue link (`DELETE /rest/api/3/issueLink/{id}`).
     pub async fn delete_issue_link(&self, link_id: &str) -> ClientResult<Value> {
-        let id = numeric_id("link_id", link_id)?;
+        let id = path::numeric_segment("link_id", link_id)?;
 
-        let url = format!("{}/issueLink/{}", self.api_root, encode_path_segment(id));
+        let url = format!("{}/issueLink/{}", self.api_root, id);
         let req = self
             .http
             .delete(&url)
@@ -603,7 +581,7 @@ impl JiraClient {
         if let Some(pk) = project_key {
             let pk = pk.trim();
             if !pk.is_empty() {
-                url.push_str(&format!("&projectKeyOrId={}", encode_path_segment(pk)));
+                url.push_str(&format!("&projectKeyOrId={}", path::encode(pk)));
             }
         }
         self.get_json(&url).await
@@ -630,10 +608,10 @@ impl JiraClient {
                 self.software_root, board_id, endpoint, PAGE_SIZE
             );
             if let Some(j) = jql {
-                url.push_str(&format!("&jql={}", encode_path_segment(j)));
+                url.push_str(&format!("&jql={}", path::encode(j)));
             }
             if let Some(token) = &next_token {
-                url.push_str(&format!("&nextPageToken={}", encode_path_segment(token)));
+                url.push_str(&format!("&nextPageToken={}", path::encode(token)));
             }
 
             let raw: Value = self.get_json(&url).await?;
@@ -844,15 +822,12 @@ impl JiraClient {
 
     /// List attachments on a Jira issue.
     pub async fn list_attachments(&self, issue_key: &str) -> ClientResult<Value> {
-        let key = issue_key.trim();
-        if key.is_empty() {
-            return Err(ClientError::invalid("issue_key must not be empty"));
-        }
+        let key = path::checked("issue_key", issue_key)?;
 
         let url = format!(
             "{}/issue/{}?fields=attachment",
             self.api_root,
-            encode_path_segment(key)
+            path::segment("issue_key", key)?
         );
         let issue: Value = self.get_json(&url).await?;
 
@@ -881,20 +856,13 @@ impl JiraClient {
         filename: &str,
         file_bytes: Vec<u8>,
     ) -> ClientResult<Value> {
-        let key = issue_key.trim();
-        if key.is_empty() {
-            return Err(ClientError::invalid("issue_key must not be empty"));
-        }
+        let key = path::segment("issue_key", issue_key)?;
         let filename = filename.trim();
         if filename.is_empty() {
             return Err(ClientError::invalid("filename must not be empty"));
         }
 
-        let url = format!(
-            "{}/issue/{}/attachments",
-            self.api_root,
-            encode_path_segment(key)
-        );
+        let url = format!("{}/issue/{}/attachments", self.api_root, key);
 
         // A multipart body cannot be cloned, so the form is rebuilt for every attempt; the bytes are shared.
         let file = Bytes::from(file_bytes);
@@ -939,12 +907,9 @@ impl JiraClient {
 
     /// Delete a Jira attachment by its ID.
     pub async fn delete_attachment(&self, attachment_id: &str) -> ClientResult<Value> {
-        let id = attachment_id.trim();
-        if id.is_empty() {
-            return Err(ClientError::invalid("attachment_id must not be empty"));
-        }
+        let id = path::numeric_segment("attachment_id", attachment_id)?;
 
-        let url = format!("{}/attachment/{}", self.api_root, encode_path_segment(id));
+        let url = format!("{}/attachment/{}", self.api_root, id);
 
         let req = self
             .http
@@ -957,15 +922,12 @@ impl JiraClient {
 
     /// List available transitions for a Jira issue.
     pub async fn get_transitions(&self, issue_key: &str) -> ClientResult<Value> {
-        let key = issue_key.trim();
-        if key.is_empty() {
-            return Err(ClientError::invalid("issue_key must not be empty"));
-        }
+        let key = path::checked("issue_key", issue_key)?;
 
         let url = format!(
             "{}/issue/{}/transitions",
             self.api_root,
-            encode_path_segment(key)
+            path::segment("issue_key", key)?
         );
         let raw: Value = self.get_json(&url).await?;
 
@@ -1001,10 +963,7 @@ impl JiraClient {
         max_results: u32,
         start_at: u32,
     ) -> ClientResult<Value> {
-        let key = issue_key.trim();
-        if key.is_empty() {
-            return Err(ClientError::invalid("issue_key must not be empty"));
-        }
+        let key = path::segment("issue_key", issue_key)?;
         check_range("max_results", u64::from(max_results), 1, 100)?;
         let max = max_results as usize;
         let field_filter = field.map(|f| f.trim().to_ascii_lowercase());
@@ -1024,7 +983,7 @@ impl JiraClient {
             let url = format!(
                 "{}/issue/{}/changelog?startAt={}&maxResults={}",
                 self.api_root,
-                encode_path_segment(key),
+                key,
                 start_at.saturating_add(consumed),
                 PAGE_SIZE
             );
@@ -1111,16 +1070,9 @@ impl JiraClient {
         issue_key: &str,
         account_id: Option<&str>,
     ) -> ClientResult<Value> {
-        let key = issue_key.trim();
-        if key.is_empty() {
-            return Err(ClientError::invalid("issue_key must not be empty"));
-        }
+        let key = path::segment("issue_key", issue_key)?;
 
-        let url = format!(
-            "{}/issue/{}/assignee",
-            self.api_root,
-            encode_path_segment(key)
-        );
+        let url = format!("{}/issue/{}/assignee", self.api_root, key);
         let account_value = match account_id.map(str::trim) {
             None | Some("") => Value::Null,
             Some(id) => Value::String(id.to_string()),
@@ -1136,20 +1088,13 @@ impl JiraClient {
         issue_key: &str,
         transition_id: &str,
     ) -> ClientResult<Value> {
-        let key = issue_key.trim();
-        if key.is_empty() {
-            return Err(ClientError::invalid("issue_key must not be empty"));
-        }
+        let key = path::segment("issue_key", issue_key)?;
         let tid = transition_id.trim();
         if tid.is_empty() {
             return Err(ClientError::invalid("transition_id must not be empty"));
         }
 
-        let url = format!(
-            "{}/issue/{}/transitions",
-            self.api_root,
-            encode_path_segment(key)
-        );
+        let url = format!("{}/issue/{}/transitions", self.api_root, key);
         let payload = json!({
             "transition": { "id": tid }
         });
@@ -1354,7 +1299,7 @@ fn shape_cursor_response(raw: &Value, max: u32, raw_issues: bool) -> Value {
 fn slim_comment(obj: &serde_json::Map<String, Value>, include_adf: bool) -> Value {
     let id = obj.get("id").cloned().unwrap_or(Value::Null);
     let plain = obj.get("body").and_then(adf_to_plain);
-    if include_adf {
+    let mut slim = if include_adf {
         json!({
             "id": id,
             "author": obj.get("author").map(slim_user).unwrap_or(Value::Null),
@@ -1371,7 +1316,15 @@ fn slim_comment(obj: &serde_json::Map<String, Value>, include_adf: bool) -> Valu
             "updated": obj.get("updated").and_then(|v| v.as_str()),
             "body": plain,
         })
+    };
+    // Only a restricted comment has a visibility object; public comments keep the key absent.
+    if let Some(vis) = obj.get("visibility").and_then(Value::as_object) {
+        slim["visibility"] = json!({
+            "type": vis.get("type").and_then(|x| x.as_str()),
+            "value": vis.get("value").and_then(|x| x.as_str()),
+        });
     }
+    slim
 }
 
 fn slim_user(v: &Value) -> Value {
@@ -1498,45 +1451,6 @@ fn adf_walk_adf(node: &Value, out: &mut String) {
             }
         }
     }
-}
-
-fn encode_path_segment(key: &str) -> String {
-    let mut out = String::with_capacity(key.len());
-    for &b in key.as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => out.push(b as char),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
-/// Trimmed issue or project key for a URL path; rejects blank and the dot segments `.` and `..`.
-fn path_key<'a>(arg: &str, value: &'a str) -> ClientResult<&'a str> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err(ClientError::invalid(format!("{arg} must not be empty")));
-    }
-    if trimmed == "." || trimmed == ".." {
-        return Err(ClientError::invalid(format!(
-            "{arg} must not be \".\" or \"..\""
-        )));
-    }
-    Ok(trimmed)
-}
-
-/// Trimmed numeric id for a URL path; rejects blank and anything but ASCII digits.
-fn numeric_id<'a>(arg: &str, value: &'a str) -> ClientResult<&'a str> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err(ClientError::invalid(format!("{arg} must not be empty")));
-    }
-    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(ClientError::invalid(format!(
-            "{arg} must be a numeric id, got {value:?}"
-        )));
-    }
-    Ok(trimmed)
 }
 
 /// JQL for the last-ranked issue of a sprint, leaving out `exclude`; keys are quoted and escaped.
@@ -2110,14 +2024,47 @@ mod tests {
     }
 
     #[test]
-    fn encode_path_segment_allows_safe_chars() {
-        assert_eq!(encode_path_segment("PROJ-123"), "PROJ-123");
-    }
+    fn slim_comment_includes_visibility_only_when_restricted() {
+        let body = json!({"type": "doc", "version": 1, "content": []});
+        let restricted = json!({
+            "id": "10100",
+            "body": body,
+            "visibility": {"type": "role", "value": "Member", "identifier": "10009"}
+        });
+        let slim = slim_comment(restricted.as_object().unwrap(), false);
+        assert_eq!(
+            slim["visibility"],
+            json!({"type": "role", "value": "Member"})
+        );
+        let slim_adf = slim_comment(restricted.as_object().unwrap(), true);
+        assert_eq!(
+            slim_adf["visibility"],
+            json!({"type": "role", "value": "Member"})
+        );
 
-    #[test]
-    fn encode_path_segment_percent_encodes_other_bytes() {
-        assert_eq!(encode_path_segment("a/b"), "a%2Fb");
-        assert_eq!(encode_path_segment("x y"), "x%20y");
+        let group = json!({"id": "10101", "body": body, "visibility": {"type": "group", "value": "developers"}});
+        assert_eq!(
+            slim_comment(group.as_object().unwrap(), false)["visibility"],
+            json!({"type": "group", "value": "developers"})
+        );
+
+        let public = json!({"id": "10102", "body": body});
+        assert!(
+            slim_comment(public.as_object().unwrap(), false)
+                .get("visibility")
+                .is_none()
+        );
+        assert!(
+            slim_comment(public.as_object().unwrap(), true)
+                .get("visibility")
+                .is_none()
+        );
+        let null_visibility = json!({"id": "10103", "body": body, "visibility": null});
+        assert!(
+            slim_comment(null_visibility.as_object().unwrap(), false)
+                .get("visibility")
+                .is_none()
+        );
     }
 
     #[test]
@@ -2127,21 +2074,21 @@ mod tests {
 
     #[test]
     fn issue_matches_by_key_ignoring_ascii_case_or_by_id() {
-        let issue = json!({"id": "10005", "key": "SWS-5"});
-        assert!(issue_matches(&issue, "SWS-5"));
-        assert!(issue_matches(&issue, "sws-5"));
+        let issue = json!({"id": "10005", "key": "PROJ-5"});
+        assert!(issue_matches(&issue, "PROJ-5"));
+        assert!(issue_matches(&issue, "proj-5"));
         assert!(issue_matches(&issue, "10005"));
-        assert!(!issue_matches(&issue, "SWS-6"));
+        assert!(!issue_matches(&issue, "PROJ-6"));
         assert!(!issue_matches(&issue, "10006"));
-        assert!(!issue_matches(&json!({"key": "SWS-5"}), "5"));
+        assert!(!issue_matches(&json!({"key": "PROJ-5"}), "5"));
         assert!(issue_matches(&json!({"id": 10005}), "10005"));
     }
 
     #[test]
     fn last_issue_jql_quotes_each_key() {
         assert_eq!(
-            last_issue_jql(29, &["SWS-1".to_string(), "SWS-2".to_string()]),
-            r#"sprint = 29 AND key not in ("SWS-1", "SWS-2") ORDER BY Rank DESC"#
+            last_issue_jql(29, &["PROJ-1".to_string(), "PROJ-2".to_string()]),
+            r#"sprint = 29 AND key not in ("PROJ-1", "PROJ-2") ORDER BY Rank DESC"#
         );
     }
 
@@ -2323,7 +2270,7 @@ mod tests {
         let issue = json!({
             "expand": "operations",
             "id": "10000",
-            "key": "SWS-1",
+            "key": "PROJ-1",
             "self": "https://example.invalid/rest/api/3/issue/10000",
             "fields": {
                 "summary": "Fix login",
@@ -2338,7 +2285,7 @@ mod tests {
         assert_eq!(
             slim_search_issue(issue.as_object().unwrap()),
             json!({
-                "key": "SWS-1",
+                "key": "PROJ-1",
                 "summary": "Fix login",
                 "status": {"name": "In Progress", "id": "3", "statusCategory": {"key": "indeterminate", "name": "In Progress"}},
                 "issuetype": {"name": "Bug"},
@@ -2351,13 +2298,13 @@ mod tests {
     #[test]
     fn slim_search_issue_with_null_and_missing_fields_gives_nulls() {
         let unassigned = json!({
-            "key": "SWS-2",
+            "key": "PROJ-2",
             "fields": {"summary": "No owner", "assignee": null, "issuetype": null, "status": null}
         });
         assert_eq!(
             slim_search_issue(unassigned.as_object().unwrap()),
             json!({
-                "key": "SWS-2",
+                "key": "PROJ-2",
                 "summary": "No owner",
                 "status": null,
                 "issuetype": null,
@@ -2365,11 +2312,11 @@ mod tests {
                 "updated": null
             })
         );
-        let bare = json!({"key": "SWS-3"});
+        let bare = json!({"key": "PROJ-3"});
         assert_eq!(
             slim_search_issue(bare.as_object().unwrap()),
             json!({
-                "key": "SWS-3",
+                "key": "PROJ-3",
                 "summary": null,
                 "status": null,
                 "issuetype": null,
@@ -2400,11 +2347,16 @@ mod tests {
                 "author": {"displayName": "Test User", "emailAddress": "test.user@example.invalid"},
                 "created": "2026-11-02T10:00:00.000+0000",
                 "updated": "2026-11-02T10:05:00.000+0000",
-                "body": "Looks good"
+                "body": "Looks good",
+                "visibility": {"type": "role", "value": null}
             })
         );
         let with_adf = slim_comment(obj, true);
         assert_eq!(with_adf["body"], "Looks good");
+        assert_eq!(
+            with_adf["visibility"],
+            json!({"type": "role", "value": null})
+        );
         assert_eq!(with_adf["body_adf"], comment["body"]);
     }
 
@@ -2835,47 +2787,6 @@ mod tests {
             ClientError::invalid(
                 r#"relation "blocks" is not a relation of link type Relates on this Jira site; use one of: "relates to" (Relates)"#
             )
-        );
-    }
-
-    #[test]
-    fn path_key_trims_and_rejects_blank_and_dot_segments() {
-        assert_eq!(path_key("issue_key", " PROJ-1 "), Ok("PROJ-1"));
-        assert_eq!(
-            path_key("issue_key", "  "),
-            Err(ClientError::invalid("issue_key must not be empty"))
-        );
-        for dot in [".", ".."] {
-            assert_eq!(
-                path_key("project_key", dot),
-                Err(ClientError::invalid(
-                    "project_key must not be \".\" or \"..\"",
-                ))
-            );
-        }
-        assert_eq!(path_key("issue_key", "a/../b"), Ok("a/../b"));
-    }
-
-    #[test]
-    fn numeric_id_trims_and_rejects_non_digits() {
-        assert_eq!(numeric_id("link_id", " 20001 "), Ok("20001"));
-        assert_eq!(
-            numeric_id("comment_id", "10042?notifyUsers=false"),
-            Err(ClientError::invalid(
-                r#"comment_id must be a numeric id, got "10042?notifyUsers=false""#
-            ))
-        );
-        for dot in [".", ".."] {
-            assert_eq!(
-                numeric_id("comment_id", dot),
-                Err(ClientError::invalid(format!(
-                    "comment_id must be a numeric id, got {dot:?}"
-                )))
-            );
-        }
-        assert_eq!(
-            numeric_id("comment_id", ""),
-            Err(ClientError::invalid("comment_id must not be empty"))
         );
     }
 

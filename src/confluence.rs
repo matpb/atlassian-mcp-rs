@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 
 use crate::credentials::AtlassianCredentials;
 use crate::error::{ClientError, ClientResult, check_range};
+use crate::path;
 use crate::transport::{self, Http};
 
 /// Max characters of `body.storage.value` returned to the model (UTF-8 scalar values, not bytes).
@@ -59,14 +60,10 @@ impl ConfluenceClient {
     }
 
     pub async fn get_page(&self, page_id: &str) -> ClientResult<Value> {
-        let id = page_id.trim();
-        if id.is_empty() {
-            return Err(ClientError::invalid("page_id must not be empty"));
-        }
-        let enc = encode_path_segment(id);
+        let id = path::numeric_segment("page_id", page_id)?;
         let url = format!(
             "{}/content/{}?expand=body.storage,version,space,history.lastUpdated",
-            self.wiki_api_root, enc
+            self.wiki_api_root, id
         );
 
         let raw: Value = self.get_json(&url).await?;
@@ -84,7 +81,7 @@ impl ConfluenceClient {
         let url = format!(
             "{}/api/v2/spaces?keys={}",
             self.wiki_base_url(),
-            encode_path_segment(space_id_or_key)
+            path::encode(space_id_or_key)
         );
         let raw: Value = self.get_json(&url).await?;
         let results = raw
@@ -186,10 +183,7 @@ impl ConfluenceClient {
         title: Option<&str>,
         version_message: Option<&str>,
     ) -> ClientResult<Value> {
-        let id = page_id.trim();
-        if id.is_empty() {
-            return Err(ClientError::invalid("page_id must not be empty"));
-        }
+        let id = path::numeric_segment("page_id", page_id)?;
         if version == 0 {
             return Err(ClientError::invalid("version must be at least 1"));
         }
@@ -235,7 +229,7 @@ impl ConfluenceClient {
             return Err(ClientError::invalid("title must not be empty"));
         }
 
-        let content_url = format!("{}/content/{}", self.wiki_api_root, encode_path_segment(id));
+        let content_url = format!("{}/content/{}", self.wiki_api_root, id);
         let raw: Value = self
             .get_json(&format!("{content_url}?expand=body.storage,version,space"))
             .await?;
@@ -517,17 +511,6 @@ fn occurrences(text: &str, find: &str) -> Vec<usize> {
     found
 }
 
-fn encode_path_segment(key: &str) -> String {
-    let mut out = String::with_capacity(key.len());
-    for &b in key.as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => out.push(b as char),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -651,15 +634,6 @@ mod tests {
         assert_eq!(slim["id"], json!("444"));
         let top = slim_search_hit(&json!({"id": 7}));
         assert_eq!(top["id"], json!("7"));
-    }
-
-    #[test]
-    fn encode_path_segment_keeps_unreserved_and_encodes_the_rest() {
-        assert_eq!(encode_path_segment("AZaz09-_"), "AZaz09-_");
-        assert_eq!(encode_path_segment("DOCS"), "DOCS");
-        assert_eq!(encode_path_segment("a b/c%"), "a%20b%2Fc%25");
-        assert_eq!(encode_path_segment("é"), "%C3%A9");
-        assert_eq!(encode_path_segment(""), "");
     }
 
     #[test]

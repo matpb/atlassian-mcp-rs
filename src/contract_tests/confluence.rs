@@ -268,23 +268,23 @@ async fn confluence_get_page_truncates_long_body_by_characters() {
 }
 
 #[tokio::test]
-async fn confluence_get_page_percent_encodes_page_id() {
+async fn confluence_page_id_must_be_numeric_before_any_request() {
     let mcp = Mcp::start().await;
-    mcp.fake.on(
-        "GET",
-        "/wiki/rest/api/content/42%20%2Fx%3Fy%25",
-        200,
-        json!({"id": "42", "title": "Odd id"}),
-    );
-
-    let out = mcp
-        .call("confluence_get_page", json!({"page_id": "42 /x?y%"}))
-        .await;
-    assert_eq!(out["title"], "Odd id");
-    assert_eq!(
-        mcp.fake.only_request().path,
-        "/wiki/rest/api/content/42%20%2Fx%3Fy%25"
-    );
+    for hostile in [".", "..", "12/../3", "42 /x?y%"] {
+        let message = format!("page_id must be a numeric id, got {hostile:?}");
+        for (tool, args) in [
+            ("confluence_get_page", json!({"page_id": hostile})),
+            (
+                "confluence_update_page",
+                json!({"page_id": hostile, "version": 20, "title": "T"}),
+            ),
+        ] {
+            let err = mcp.call_err(tool, args).await;
+            assert_eq!(err["code"], -32602, "{tool} {hostile:?}");
+            assert_eq!(err["message"], message.as_str(), "{tool} {hostile:?}");
+        }
+    }
+    assert!(mcp.fake.requests().is_empty());
 }
 
 #[tokio::test]

@@ -162,9 +162,9 @@ To **read** rich content without losing structure, call **`jira_get_issue`** wit
 
 | Tool | Description |
 |------|-------------|
-| `jira_get_issue` | Compact issue: `key`, `summary`, plain-text `description`, `status`, `attachments`, all comments. Optional **`include_adf`** adds `description_adf` and per-comment **`body_adf`** (raw ADF) for lossless editing. |
+| `jira_get_issue` | Compact issue: `key`, `summary`, plain-text `description`, `status`, `attachments`, all comments. Optional **`include_adf`** adds `description_adf` and per-comment **`body_adf`** (raw ADF) for lossless editing. A comment restricted to a role or group carries visibility {type, value}; a public comment has no visibility field. |
 | `jira_add_comment` | Add a comment. **`content_format`**: `plain` (default) or **`adf`** (JSON string of full ADF document). |
-| `jira_update_comment` | Replace a comment's body via `PUT /rest/api/3/issue/{key}/comment/{id}`: **`issue_key`**, **`comment_id`** (from `jira_get_issue`), **`comment`**, same **`content_format`** as `jira_add_comment`. **`notify`** (default `true`); `false` sends `notifyUsers=false`. Returns the updated comment. |
+| `jira_update_comment` | Replace a comment's body via `PUT /rest/api/3/issue/{key}/comment/{id}`: **`issue_key`**, **`comment_id`** (from `jira_get_issue`), **`comment`**, same **`content_format`** as `jira_add_comment`. **`notify`** (default `true`); `false` sends `notifyUsers=false`. Returns the updated comment. Editing a restricted comment keeps its restriction; the returned comment then carries visibility {type, value}. |
 | `jira_delete_comment` | **Permanently** delete a comment via `DELETE /rest/api/3/issue/{key}/comment/{id}`: **`issue_key`**, **`comment_id`**. No undo. Jira's API has no notification option for this call, so the tool has none: an extra argument such as `notify` is refused (an `isError` result, `failed to deserialize parameters: unknown field ...`) and nothing is deleted. |
 | `jira_update_description` | Replace description; same **`content_format`** as `jira_add_comment`. |
 | `jira_update_summary` | Replace an issue's summary (title) via `PUT /rest/api/3/issue/{key}`. Plain text, trimmed. |
@@ -241,6 +241,10 @@ Most tools accept optional `workspace` (overrides `X-Bitbucket-Workspace`) and, 
 | `bitbucket_update_pipeline_variable` | Update by key name or UUID; omitted fields are carried over. `value` is required for a secured variable. Needs `admin:pipeline:bitbucket`. |
 | `bitbucket_delete_pipeline_variable` | Delete by key name or UUID. Needs `admin:pipeline:bitbucket`. |
 
+## Tool hints
+
+Every tool declares MCP annotations, so a client can tell what a call may do before making it. Read tools (list, get, search) set `readOnlyHint` true. Tools that only add something (a comment, an issue, a link, a page, a pull request, an approval) set `destructiveHint` false. Tools that change or remove existing data (edits, transitions, moves, merges, declines, deletes) set `destructiveHint` true, and so does `bitbucket_trigger_pipeline`, because a pipeline run can deploy. `idempotentHint` is true where a second identical call leaves the same state. Hints describe the effect of a call; they do not replace the description, which says what is irreversible.
+
 ## Errors and paging
 
 A failed tool call comes back as a JSON-RPC error, not as a result with `isError`, with one exception: arguments that do not fit the tool's schema (a wrong type, a missing required argument, or an unknown argument on a tool that refuses extras) are answered before any Atlassian request with an `isError` result whose text starts `failed to deserialize parameters:`. The code says whose fault it is:
@@ -258,7 +262,7 @@ When an upstream API refused the request, the message carries its HTTP status fi
 | Bitbucket | `Bitbucket returned 404 Not Found: <response body>` |
 | Jira (`jira_search`) | `Jira search/jql failed: Jira returned 429 Too Many Requests: <response body> (rate limited after 4 attempts; retry after 12 seconds)` |
 | Jira (other tools) | `Jira returned 403 Forbidden: <response body>` |
-| Jira (`jira_move_to_sprint`, rank step) | `issues were added to sprint 29 but not ranked to the bottom: Jira returned 400 Bad Request: <response body>` (the add already applied; a partial rank names the failed keys as `Jira could not rank SWS-2: <error>`) |
+| Jira (`jira_move_to_sprint`, rank step) | `issues were added to sprint 29 but not ranked to the bottom: Jira returned 400 Bad Request: <response body>` (the add already applied; a partial rank names the failed keys as `Jira could not rank PROJ-2: <error>`) |
 
 Jira Cloud answers a bad email or API token as an anonymous user, with a status that depends on the endpoint (200 with no results for a search, 404 for an issue). Every Jira tool checks the `X-Seraph-LoginReason` header first and fails with `Jira returned 401 Unauthorized: X-Seraph-LoginReason AUTHENTICATED_FAILED (check email and API token)` instead.
 

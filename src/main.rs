@@ -5,6 +5,7 @@ mod credentials;
 mod error;
 mod jira;
 mod mcp;
+mod path;
 mod transport;
 mod upload;
 

@@ -7,6 +7,8 @@ This codebase is yours: what it's for and how it's built are your call, and you'
 - Run `cargo fmt --all` before committing: CI fails on `cargo fmt --all -- --check`, and that has broken master before.
 - Every new tool lands with its README tool-table row and a contract test in `src/contract_tests/<product>.rs` asserting its outgoing request and its output. Then refresh the tools/list snapshot: `UPDATE_TOOLS_SNAPSHOT=1 cargo test tools_list_matches_snapshot` and review the fixture diff.
 - Test against real Jira or Bitbucket only on a throwaway issue or PR you created yourself, then clean it up.
+- URL paths: a caller value only enters a path through `crate::path` (`segment`, `segment_keep_dot`, `numeric_segment`, `file_path`), which rejects `.` and `..`; percent-encoding alone does not stop a dot segment. Add the tool to the dot-segment table test of its product.
+- Every tool declares `annotations(...)`; `every_tool_declares_its_hints` in `src/contract_tests/snapshot.rs` lists each tool by name.
 - Public repo: no site URLs, emails, tokens, hostnames or workspace names in code, tests, README or commits. Tests use stub literals that do not look like credentials.
 
 ## Commands
